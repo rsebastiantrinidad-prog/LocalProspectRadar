@@ -63,7 +63,15 @@ Streamlit sigue funcionando en paralelo mientras se construye el nuevo frontend.
 
 ## Claves de API (`.env`)
 
-Copiá `.env.example` como `.env` y completá `APIFY_TOKEN`, `GROQ_API_KEY` y `GROQ_MODEL`. El archivo está en `.gitignore` y **no se sube a git**. No pegues claves en chats ni en el código.
+Copiá `.env.example` como `.env` y completá `APIFY_TOKEN`, `GROQ_API_KEY` y `GROQ_MODEL`. El archivo está en `.gitignore` y **no se sube a git**. No pegues claves en chats ni en el código, y **nunca en `.env.example`** (ese sí se versiona: un test y un hook de git lo bloquean si trae valores).
+
+## Análisis profundo del sector (Apify + Groq)
+
+Para leer reseñas completas se usa un proveedor externo; Maps sin sesión solo muestra 5.
+
+- **Apify** (`gmaps_scraper/providers/apify.py`): corre el actor oficial *Google Maps Reviews Scraper*. Se pide `reviewsSort: lowestRanking`, un `maxReviews` acotado (el actor viene en 10 millones), `reviewsOrigin: google` y `personalData: false` (sin nombres, fotos ni enlaces de autores). Costo medido: **USD 0,0006 por reseña + 0,00005 por corrida**; el plan gratuito (USD 5 al mes) alcanza para ~8.000 reseñas. Cada corrida lleva un tope duro de gasto (`maxTotalChargeUsd`).
+- **Groq** (`gmaps_scraper/llm/client.py`): clasifica cada reseña en problemas que se resuelven con tecnología (no responden, turnos y esperas, precios e información, demoras, pagos, reclamos) o no (trato y calidad). Modelo elegido: **`openai/gpt-oss-20b`** (probado contra `gpt-oss-120b` y `qwen3.8-27b` con reseñas reales). El plan gratuito limita a **8.000 tokens por minuto**, así que el análisis masivo se dosifica.
+- Prueba real: 115 reseñas negativas de 3 negocios → 2,4 minutos y USD 0,07 en total.
 
 ## Logs
 
