@@ -8,13 +8,14 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator, Literal, Optional
+from typing import AsyncIterator, Callable, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from gmaps_scraper.api.deep import DeepRunner, load_sector_rows, register_deep_routes
 from gmaps_scraper.api.runner import CommandBuilder, SearchRunner, default_command
 from gmaps_scraper.api.schemas import (
     IdsIn,
@@ -30,6 +31,7 @@ from gmaps_scraper.api.schemas import (
 from gmaps_scraper.config import (
     DEFAULT_CATEGORIES,
     DEFAULT_DB_PATH,
+    DEEP_DB_PATH,
     DEFAULT_ZOOM,
     FRONTEND_DIST,
     GRID_STEP_KM,
@@ -38,6 +40,8 @@ from gmaps_scraper.config import (
     RUNS_DIR,
 )
 from gmaps_scraper.analysis.sector import analyze_sector
+from gmaps_scraper.deep.pipeline import DeepAnalysis
+from gmaps_scraper.deep.store import DeepStore
 from gmaps_scraper.logging_setup import setup_logging
 from gmaps_scraper.progress import WEB_LABELS
 from gmaps_scraper.settings import get_setting, is_configured
@@ -98,9 +102,12 @@ def create_app(
     configure_logging: bool = True,
     stop_grace_s: float = 30.0,
     poll_s: float = 0.4,
+    deep_engine_factory: Callable[[DeepStore], DeepAnalysis] = DeepAnalysis,
 ) -> FastAPI:
     db_path, log_dir, frontend_dir = Path(db_path), Path(log_dir), Path(frontend_dir)
     runner = SearchRunner(db_path, Path(runs_dir), command_builder, stop_grace_s=stop_grace_s, poll_s=poll_s)
+    deep_store = DeepStore(db_path.parent / DEEP_DB_PATH.name)  # junto a leads.db
+    deep_runner = DeepRunner(deep_store, deep_engine_factory(deep_store))
 
     def open_db() -> LeadDatabase:
         return LeadDatabase(db_path)
@@ -111,12 +118,15 @@ def create_app(
             setup_logging(log_name="api.log")
         with open_db() as db:
             db.mark_stale_runs(status="stopped")  # búsquedas que quedaron "en curso" de un apagado anterior
+        deep_store.mark_stale_runs()
         log.info("API lista · base: %s", db_path)
         yield
         await runner.shutdown()
+        await asyncio.to_thread(deep_runner.shutdown)
 
     app = FastAPI(title="Local Prospect Radar", version="0.1.0", lifespan=lifespan)
     app.state.runner = runner
+    app.state.deep_runner = deep_runner
     app.state.open_db = open_db
     app.add_middleware(
         CORSMiddleware,
@@ -328,22 +338,14 @@ def create_app(
             raise HTTPException(422, "run_ids debe ser una lista de números separados por coma")
         if not ids:
             raise HTTPException(422, "Indicá al menos una búsqueda")
-        rows: dict[str, dict] = {}
-        runs = []
         with open_db() as db:
-            for run_id in ids:
-                run = require_run(db, run_id)
-                runs.append({"id": run["id"], "zone": run["zone"], "categories": run["categories"],
-                             "results_count": run["results_count"]})
-                for r in db.run_results(run_id):
-                    rows.setdefault(r["id"], r)  # un negocio en varias búsquedas cuenta una vez
-        data = list(rows.values())
-        if category:
-            data = [r for r in data if r["query_category"].lower() == category.lower()]
+            runs, data = load_sector_rows(db, ids, category)  # un negocio en varias búsquedas cuenta una vez
         return {
             "runs": runs, "category": category,
             "analysis": analyze_sector(data, high_complaint=high_complaint, min_reviews=min_reviews),
         }
+
+    register_deep_routes(app, open_db, deep_runner)
 
     # ------------------------------------------------------------------ prospectos
 

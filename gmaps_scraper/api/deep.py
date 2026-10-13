@@ -1,0 +1,183 @@
+"""Análisis profundo del sector por API: estimar, confirmar el costo, seguir el progreso y leer el informe.
+
+Corre un análisis por vez en un hilo propio (el cupo de tokens de Groq es uno solo: dos análisis en
+paralelo no terminarían antes). El progreso queda en la base: el front lo consulta con GET.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Callable, Optional
+
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from gmaps_scraper.deep.aggregate import problem_detail
+from gmaps_scraper.deep.merge import apply_groups
+from gmaps_scraper.deep.pipeline import DeepAnalysis, DeepParams, sector_key
+from gmaps_scraper.deep.store import DeepStore
+from gmaps_scraper.deep.taxonomy import PROMPT_VERSION
+from gmaps_scraper.settings import is_configured
+from gmaps_scraper.storage.database import LeadDatabase
+
+log = logging.getLogger(__name__)
+
+
+class DeepIn(BaseModel):
+    run_ids: list[int] = Field(..., min_length=1, description="Búsquedas de donde salen los negocios (se unen sin repetir).")
+    category: Optional[str] = Field(None, description="Rubro a analizar. Obligatorio si las búsquedas tienen varios.")
+    max_businesses: int = Field(20, ge=1, le=100)
+    reviews_per_business: int = Field(30, ge=5, le=200, description="Tope de reseñas negativas por negocio.")
+    max_stars: int = Field(3, ge=1, le=3, description="Qué cuenta como reseña negativa: de 1 a este número de estrellas.")
+    min_negatives: int = Field(3, ge=1)
+
+    def params(self) -> DeepParams:
+        return DeepParams(self.max_businesses, self.reviews_per_business, self.max_stars, self.min_negatives)
+
+
+class DeepStartIn(DeepIn):
+    max_cost_usd: float = Field(..., ge=0, le=50, description="Gasto máximo en Apify que confirmó el usuario.")
+
+
+def load_sector_rows(db: LeadDatabase, run_ids: list[int], category: Optional[str]) -> tuple[list[dict], list[dict]]:
+    """Negocios de varias búsquedas (cada uno una vez), opcionalmente de un rubro. Devuelve (búsquedas, filas)."""
+    rows: dict[str, dict] = {}
+    runs = []
+    for run_id in dict.fromkeys(run_ids):
+        run = db.get_run(run_id)
+        if run is None:
+            raise HTTPException(404, f"No existe la búsqueda #{run_id}")
+        runs.append({"id": run["id"], "zone": run["zone"], "categories": run["categories"], "results_count": run["results_count"]})
+        for r in db.run_results(run_id):
+            rows.setdefault(r["id"], r)
+    data = list(rows.values())
+    if category:
+        data = [r for r in data if r["query_category"].lower() == category.lower()]
+    return runs, data
+
+
+class DeepRunner:
+    def __init__(self, store: DeepStore, engine: DeepAnalysis) -> None:
+        self.store, self.engine = store, engine
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self.active_id: Optional[int] = None
+
+    @property
+    def busy(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, plan: dict, max_cost_usd: float, extra: dict) -> int:
+        with self._lock:
+            if self.busy:
+                raise HTTPException(409, f"Ya hay un análisis profundo en curso (#{self.active_id})")
+            run_id = self.store.create_run({**extra, "sector": plan["sector"], "max_cost_usd": max_cost_usd,
+                                            "lead_ids": [b["lead_id"] for b in plan["businesses"]],
+                                            "estimate": {k: plan[k] for k in ("apify_cost_usd", "reviews_to_fetch",
+                                                                               "reviews_to_classify", "minutes")}})
+            self._stop.clear()
+            self.active_id = run_id
+            self._thread = threading.Thread(target=self._work, args=(run_id, plan, max_cost_usd), daemon=True,
+                                            name=f"deep-{run_id}")
+            self._thread.start()
+            return run_id
+
+    def _work(self, run_id: int, plan: dict, max_cost_usd: float) -> None:
+        try:
+            report = self.engine.run(run_id, plan, max_cost_usd, should_stop=self._stop.is_set)
+            run = self.store.get_run(run_id) or {}
+            progress = {**(run.get("progress") or {}), "stage": "done"}
+            self.store.finish_run(run_id, "stopped" if self._stop.is_set() else "done", report=report, progress=progress)
+        except Exception as exc:  # noqa: BLE001 - cualquier falla queda registrada en la corrida
+            log.exception("Análisis profundo #%d falló", run_id)
+            self.store.finish_run(run_id, "error", error=str(exc))
+        finally:
+            self.active_id = None
+
+    def stop(self, run_id: int) -> bool:
+        if self.active_id != run_id:
+            return False
+        self._stop.set()
+        return True
+
+    def shutdown(self, wait_s: float = 10.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(wait_s)
+
+
+def register_deep_routes(app: FastAPI, open_db: Callable[[], LeadDatabase], runner: DeepRunner) -> None:
+    store, engine = runner.store, runner.engine
+
+    def plan_for(body: DeepIn) -> dict:
+        with open_db() as db:
+            _, rows = load_sector_rows(db, body.run_ids, body.category)
+        categories = sorted({r["query_category"] for r in rows})
+        sector = body.category or (categories[0] if len(categories) == 1 else None)
+        if not sector:
+            raise HTTPException(422, f"Las búsquedas tienen varios rubros ({', '.join(categories) or 'ninguno'}): elegí uno")
+        plan = engine.plan(rows, sector, body.params())
+        plan["integrations"] = {"apify": is_configured("APIFY_TOKEN"), "groq": is_configured("GROQ_API_KEY")}
+        return plan
+
+    def require(run_id: int) -> dict:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(404, f"No existe el análisis profundo #{run_id}")
+        if run["status"] == "running" and runner.active_id != run_id:
+            run["status"] = "stopped"  # quedó "en curso" de un apagado anterior
+        return run
+
+    @app.post("/api/sector/deep/estimate", tags=["sector"])
+    def deep_estimate(body: DeepIn) -> dict:
+        """Lista corta, reseñas a comprar, costo y tiempo estimados. No gasta nada."""
+        return plan_for(body)
+
+    @app.post("/api/sector/deep", status_code=202, tags=["sector"])
+    def deep_start(body: DeepStartIn) -> dict:
+        """Inicia el análisis con el gasto máximo confirmado. Si el costo estimado ya no entra, pide reconfirmar."""
+        plan = plan_for(body)
+        if not plan["businesses"]:
+            raise HTTPException(422, "Ningún negocio tiene reseñas negativas suficientes para analizar")
+        if plan["needs_apify"] and not plan["integrations"]["apify"]:
+            raise HTTPException(503, "Falta configurar APIFY_TOKEN en .env")
+        if plan["needs_groq"] and not plan["integrations"]["groq"]:
+            raise HTTPException(503, "Falta configurar GROQ_API_KEY en .env")
+        if plan["apify_cost_usd"] > body.max_cost_usd:
+            raise HTTPException(409, f"El costo estimado (USD {plan['apify_cost_usd']}) supera el máximo confirmado "
+                                     f"(USD {body.max_cost_usd}): volvé a estimar y confirmar")
+        run_id = runner.start(plan, body.max_cost_usd, body.model_dump(exclude={"max_cost_usd"}))
+        return require(run_id)
+
+    @app.get("/api/sector/deep", tags=["sector"])
+    def deep_list(limit: int = Query(50, ge=1, le=500)) -> list[dict]:
+        runs = store.list_runs(limit)
+        for r in runs:
+            if r["status"] == "running" and runner.active_id != r["id"]:
+                r["status"] = "stopped"
+        return runs
+
+    @app.get("/api/sector/deep/{run_id}", tags=["sector"])
+    def deep_get(run_id: int) -> dict:
+        """La corrida con su progreso y, al terminar, el informe."""
+        return require(run_id)
+
+    @app.post("/api/sector/deep/{run_id}/stop", status_code=202, tags=["sector"])
+    def deep_stop(run_id: int) -> dict:
+        """Detiene el análisis: lo ya descargado y clasificado queda guardado y se arma un informe parcial."""
+        require(run_id)
+        if not runner.stop(run_id):
+            raise HTTPException(409, f"El análisis #{run_id} no está en curso")
+        return {"id": run_id, "stopping": True}
+
+    @app.get("/api/sector/deep/{run_id}/problem", tags=["sector"])
+    def deep_problem(run_id: int, theme: str, problem: str) -> dict:
+        """Toda la evidencia de un problema del informe: cada cita con su negocio, estrellas y fecha."""
+        run = require(run_id)
+        sector = sector_key(run["params"]["sector"])
+        rows = apply_groups(store.problem_rows(PROMPT_VERSION, run["params"]["lead_ids"]), store.label_groups(sector))
+        quotes = problem_detail(rows, theme, problem)
+        if not quotes:
+            raise HTTPException(404, "Ese problema no aparece en este análisis")
+        return {"theme": theme, "problem": problem, "quotes": quotes}

@@ -70,8 +70,19 @@ Copiá `.env.example` como `.env` y completá `APIFY_TOKEN`, `GROQ_API_KEY` y `G
 Para leer reseñas completas se usa un proveedor externo; Maps sin sesión solo muestra 5.
 
 - **Apify** (`gmaps_scraper/providers/apify.py`): corre el actor oficial *Google Maps Reviews Scraper*. Se pide `reviewsSort: lowestRanking`, un `maxReviews` acotado (el actor viene en 10 millones), `reviewsOrigin: google` y `personalData: false` (sin nombres, fotos ni enlaces de autores). Costo medido: **USD 0,0006 por reseña + 0,00005 por corrida**; el plan gratuito (USD 5 al mes) alcanza para ~8.000 reseñas. Cada corrida lleva un tope duro de gasto (`maxTotalChargeUsd`).
-- **Groq** (`gmaps_scraper/llm/client.py`): clasifica cada reseña en problemas que se resuelven con tecnología (no responden, turnos y esperas, precios e información, demoras, pagos, reclamos) o no (trato y calidad). Modelo elegido: **`openai/gpt-oss-20b`** (probado contra `gpt-oss-120b` y `qwen3.8-27b` con reseñas reales). El plan gratuito limita a **8.000 tokens por minuto**, así que el análisis masivo se dosifica.
-- Prueba real: 115 reseñas negativas de 3 negocios → 2,4 minutos y USD 0,07 en total.
+- **Groq** (`gmaps_scraper/deep/classifier.py`): detecta los **problemas** de cada reseña negativa (no soluciones): tema (trato, esperas, organización, precios, calidad, negligencia, comunicación, higiene, posventa, honestidad), una etiqueta concreta ("turno no respetado"), gravedad 1-3 y la **cita textual** (el modelo devuelve números de oración y la cita se arma con el texto exacto; sin cita no hay problema). Modelo: **`openai/gpt-oss-120b`** (el 20b daba etiquetas genéricas). Lotes de **15 reseñas por llamada**: con más el modelo se vuelve perezoso.
+- **Rendimiento medido** (plan gratuito de Groq, 8.000 tokens/minuto): ~38 reseñas por minuto, ~230 tokens por reseña, 100% de problemas con cita. El cupo es el cuello de botella: el tier Developer de Groq lo multiplica y el clasificador se adapta solo al límite de la cuenta.
+- **Unificación** (`deep/merge.py`): las etiquetas parecidas se agrupan por rubro y tema ("no atienden teléfono", "no contestan llamadas" → un problema). Es incremental: los grupos se guardan y solo se envían las etiquetas nuevas.
+- **Informe** (`deep/aggregate.py`): por problema, cuántos **negocios** lo sufren (amplitud) y en cuántas **reseñas** aparece, con su alcance (`sector`, `varios`, `concentrado`, `un negocio`), gravedad, recencia, variantes y citas de negocios distintos.
+- **Base propia** `data/deep.db` (SQLite, aparte de `leads.db`): reseñas, problemas, grupos de etiquetas y corridas. Nada se paga ni se analiza dos veces; detener o una caída no pierde lo hecho. No guarda datos de los autores.
+
+| Endpoint | Para qué |
+|---|---|
+| `POST /api/sector/deep/estimate` | Lista corta (negocios con más reseñas de 1-3★ según el histograma), reseñas a comprar, costo y minutos estimados. No gasta |
+| `POST /api/sector/deep` | Inicia con `max_cost_usd` confirmado (si el costo estimado ya no entra, devuelve 409) |
+| `GET /api/sector/deep`, `GET /api/sector/deep/{id}` | Corridas, progreso por etapa e informe |
+| `POST /api/sector/deep/{id}/stop` | Detiene y arma un informe parcial con lo ya analizado |
+| `GET /api/sector/deep/{id}/problem?theme=&problem=` | Toda la evidencia de un problema (citas con negocio, estrellas y fecha) |
 
 ## Logs
 
@@ -136,6 +147,9 @@ gmaps_scraper/
 ├── storage/
 │   └── database.py       # SQLite (historial de búsquedas, prospectos) + exportación .xlsx/.csv
 ├── analysis/             # Análisis básico del sector
+├── deep/                 # Análisis profundo: oraciones, clasificador, descarga, unificación, informe, base (deep.db)
+├── providers/            # Apify
+├── llm/                  # Cliente de Groq (API compatible con OpenAI)
 ├── settings.py           # Claves de API desde .env
 ├── api/                  # API FastAPI: rutas, esquemas y ejecución de búsquedas con progreso (SSE)
 ├── progress.py           # Traduce el log de la CLI a eventos de progreso

@@ -29,9 +29,10 @@ RATE_LIMIT_HEADERS = (
 class LLMError(RuntimeError):
     """Falla al llamar al proveedor. El mensaje no incluye la clave."""
 
-    def __init__(self, message: str, status: Optional[int] = None) -> None:
+    def __init__(self, message: str, status: Optional[int] = None, failed_generation: Optional[str] = None) -> None:
         super().__init__(message)
         self.status = status
+        self.failed_generation = failed_generation  # texto que el modelo generó cuando el JSON salió inválido
 
 
 @dataclass
@@ -42,6 +43,9 @@ class ChatResult:
     latency_s: float
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
+    cached_tokens: int = 0       # parte del prompt que el proveedor ya tenía en caché
+    reasoning_tokens: int = 0    # tokens de razonamiento interno (cuentan como salida)
+    finish_reason: Optional[str] = None   # "stop" = terminó bien; "length" = se cortó por max_tokens
     rate_limits: dict[str, str] = field(default_factory=dict)
 
 
@@ -80,13 +84,15 @@ class ChatClient:
         return {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
 
     def _error(self, response: httpx.Response) -> LLMError:
-        detail = ""
+        detail, failed = "", None
         try:
-            detail = response.json().get("error", {}).get("message", "")
+            error = response.json().get("error", {})
+            detail, failed = error.get("message", ""), error.get("failed_generation")
         except Exception:
             detail = response.text[:200]
         detail = detail.replace(self._api_key, "***")  # nunca devolver la clave, ni por accidente
-        return LLMError(f"{response.status_code}: {detail or 'error del proveedor'}", status=response.status_code)
+        return LLMError(f"{response.status_code}: {detail or 'error del proveedor'}", status=response.status_code,
+                        failed_generation=failed)
 
     def list_models(self) -> list[dict]:
         try:
@@ -126,6 +132,8 @@ class ChatClient:
         data = response.json()
         content = (data["choices"][0]["message"].get("content") or "").strip()
         usage = data.get("usage") or {}
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
         return ChatResult(
             content=content,
             parsed=extract_json(content) if json_mode else None,
@@ -133,6 +141,9 @@ class ChatClient:
             latency_s=round(latency, 2),
             prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"),
+            cached_tokens=cached,
+            reasoning_tokens=reasoning,
+            finish_reason=data["choices"][0].get("finish_reason"),
             rate_limits={h: response.headers[h] for h in RATE_LIMIT_HEADERS if h in response.headers},
         )
 

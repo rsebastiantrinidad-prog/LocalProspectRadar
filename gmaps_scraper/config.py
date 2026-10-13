@@ -92,3 +92,6 @@ DEFAULT_CATEGORIES = (
     "tiendas de ropa", "zapaterias", "opticas", "librerias", "floristerias",
     "lavanderias", "mueblerias", "vidrierias", "electricistas", "fotografos",
 )
+
+# --- Análisis profundo ---
+DEEP_DB_PATH = BASE_DIR / "data" / "deep.db"

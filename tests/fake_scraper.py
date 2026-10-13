@@ -60,6 +60,7 @@ def main() -> int:
             website_type=WebsiteType.NONE if i % 2 else WebsiteType.CUSTOM_DOMAIN,
             lead_score=100 - i, reviews_count=10 * i, latitude=-31.0 + i / 1000, longitude=-64.0,
             phone=f"351000{i:04d}", address=f"Calle {i}",
+            maps_url=f"https://www.google.com/maps/place/Negocio+{i}/data=!4m7!3m6!1s0x9432a28b{i:08x}:0xd7d9ce46{i:08x}!8m2",
         )
         if args.reputation:
             db.save_reputation(lead.id, Reputation(
