@@ -1,0 +1,9 @@
+playwright>=1.45
+pydantic>=2.6
+typer>=0.12
+pandas>=2.1
+openpyxl>=3.1
+tldextract>=5.1
+streamlit>=1.40
+# Opcional: evasión básica de fingerprinting (se detecta automáticamente si está instalado)
+# playwright-stealth>=2.0

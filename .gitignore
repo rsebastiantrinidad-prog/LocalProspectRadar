@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Secretos y configuración local (la clave de Groq va en .env, nunca en el código)
+.env
+.env.*
+!.env.example
+
+# Datos del usuario: leads, historial de búsquedas, logs y exportaciones
+data/*.db
+data/*.db-journal
+logs/
+*.xlsx
+*.csv
+
+# Frontend (cuando se agregue)
+node_modules/
+dist/
+
+# Sistema
+Thumbs.db
+.DS_Store

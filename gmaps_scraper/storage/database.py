@@ -1,0 +1,305 @@
+"""Capa SQLite: historial de búsquedas, sus resultados y los prospectos guardados.
+
+- `search_runs` / `run_results`: lo que devolvió cada búsqueda. Es el historial de trabajo:
+  no son prospectos hasta que el usuario elige guardarlos.
+- `leads`: "Mis prospectos", solo lo que el usuario seleccionó para trabajar.
+"""
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import BinaryIO, Iterable, Optional, Union
+
+from gmaps_scraper.models import LeadRecord, WebsiteType
+
+COLUMNS = (
+    "id", "name", "query_category", "detected_category", "address", "phone",
+    "raw_website", "website_type", "rating", "reviews_count", "price_level",
+    "is_claimed", "latitude", "longitude", "maps_url", "lead_score", "scraped_at",
+)
+
+_LEAD_COLUMNS_SQL = """
+    name              TEXT NOT NULL,
+    query_category    TEXT NOT NULL,
+    detected_category TEXT,
+    address           TEXT,
+    phone             TEXT,
+    raw_website       TEXT,
+    website_type      TEXT NOT NULL,
+    rating            REAL,
+    reviews_count     INTEGER NOT NULL DEFAULT 0,
+    price_level       TEXT,
+    is_claimed        INTEGER NOT NULL DEFAULT 0,
+    latitude          REAL,
+    longitude         REAL,
+    maps_url          TEXT,
+    lead_score        INTEGER NOT NULL DEFAULT 0,
+    scraped_at        TEXT NOT NULL
+"""
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS leads (
+    id                TEXT PRIMARY KEY,
+    {_LEAD_COLUMNS_SQL}
+);
+CREATE INDEX IF NOT EXISTS idx_leads_website_type ON leads (website_type);
+CREATE INDEX IF NOT EXISTS idx_leads_lead_score ON leads (lead_score);
+CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads (phone);
+
+CREATE TABLE IF NOT EXISTS search_runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    status        TEXT NOT NULL DEFAULT 'running',  -- running | done | error | stopped
+    categories    TEXT NOT NULL,                     -- JSON list
+    zone          TEXT NOT NULL,                     -- descripción legible de la zona
+    params        TEXT NOT NULL DEFAULT '{{}}'       -- JSON con los parámetros de la corrida
+);
+
+CREATE TABLE IF NOT EXISTS run_results (
+    run_id            INTEGER NOT NULL,
+    id                TEXT NOT NULL,
+    {_LEAD_COLUMNS_SQL},
+    distance_km       REAL,
+    PRIMARY KEY (run_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_run_results_run ON run_results (run_id);
+"""
+
+NO_WEBSITE_TYPES = (WebsiteType.NONE, WebsiteType.SOCIAL_MEDIA, WebsiteType.AGGREGATOR)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _lead_row(lead: LeadRecord) -> dict:
+    data = lead.model_dump()
+    data["website_type"] = lead.website_type.value
+    data["is_claimed"] = int(lead.is_claimed)
+    data["scraped_at"] = lead.scraped_at.isoformat()
+    return {c: data[c] for c in COLUMNS}
+
+
+def _clean_rows(rows: Iterable[sqlite3.Row]) -> list[dict]:
+    out = [dict(r) for r in rows]
+    for r in out:
+        r["is_claimed"] = bool(r["is_claimed"])
+    return out
+
+
+class LeadDatabase:
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        if str(path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(path), timeout=15)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "LeadDatabase":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ Mis prospectos
+
+    def upsert(self, lead: LeadRecord) -> None:
+        self._upsert_rows([_lead_row(lead)])
+
+    def _upsert_rows(self, rows: list[dict]) -> None:
+        placeholders = ", ".join(f":{c}" for c in COLUMNS)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in COLUMNS if c != "id")
+        with self.conn:
+            self.conn.executemany(
+                f"INSERT INTO leads ({', '.join(COLUMNS)}) VALUES ({placeholders}) "
+                f"ON CONFLICT(id) DO UPDATE SET {updates}",
+                rows,
+            )
+
+    def delete_leads(self, ids: Iterable[str]) -> int:
+        ids = list(ids)
+        with self.conn:
+            cur = self.conn.executemany("DELETE FROM leads WHERE id = ?", [(i,) for i in ids])
+        return cur.rowcount if cur.rowcount >= 0 else len(ids)
+
+    def saved_ids(self) -> set[str]:
+        return {r[0] for r in self.conn.execute("SELECT id FROM leads")}
+
+    def iter_dedup_records(self) -> Iterable[dict]:
+        cur = self.conn.execute(
+            "SELECT id, name, address, phone, latitude, longitude, maps_url FROM leads"
+        )
+        for row in cur:
+            yield dict(row)
+
+    def query_leads(
+        self,
+        min_score: int = 0,
+        no_website_only: bool = False,
+        category: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[dict]:
+        sql = "SELECT * FROM leads WHERE lead_score >= ?"
+        params: list = [min_score]
+        if no_website_only:
+            sql += f" AND website_type IN ({', '.join('?' for _ in NO_WEBSITE_TYPES)})"
+            params.extend(t.value for t in NO_WEBSITE_TYPES)
+        if category:
+            sql += " AND query_category = ? COLLATE NOCASE"
+            params.append(category)
+        sql += " ORDER BY lead_score DESC, reviews_count DESC"
+        if limit:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return _clean_rows(self.conn.execute(sql, params))
+
+    def stats(self) -> dict:
+        total, avg = self.conn.execute(
+            "SELECT COUNT(*), COALESCE(AVG(lead_score), 0) FROM leads"
+        ).fetchone()
+        by_type = dict(
+            self.conn.execute("SELECT website_type, COUNT(*) FROM leads GROUP BY website_type").fetchall()
+        )
+        by_category = dict(
+            self.conn.execute(
+                "SELECT query_category, COUNT(*) FROM leads GROUP BY query_category ORDER BY 2 DESC"
+            ).fetchall()
+        )
+        return {"total": total, "avg_score": round(avg, 1), "by_type": by_type, "by_category": by_category}
+
+    # ------------------------------------------------------------------ Búsquedas y resultados
+
+    def create_run(self, categories: list[str], zone: str, params: Optional[dict] = None) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO search_runs (started_at, categories, zone, params) VALUES (?, ?, ?, ?)",
+                (_now(), json.dumps(categories, ensure_ascii=False), zone,
+                 json.dumps(params or {}, ensure_ascii=False)),
+            )
+        return int(cur.lastrowid)
+
+    def finish_run(self, run_id: int, status: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE search_runs SET status = ?, finished_at = ? WHERE id = ?", (status, _now(), run_id)
+            )
+
+    def set_run_center(self, run_id: int, lat: float, lon: float) -> None:
+        """Guarda el centro geolocalizado (búsquedas por texto con radio) para dibujar la zona."""
+        row = self.conn.execute("SELECT params FROM search_runs WHERE id = ?", (run_id,)).fetchone()
+        params = json.loads(row[0] or "{}") if row else {}
+        params.update(lat=lat, lon=lon)
+        with self.conn:
+            self.conn.execute("UPDATE search_runs SET params = ? WHERE id = ?",
+                              (json.dumps(params, ensure_ascii=False), run_id))
+
+    def mark_stale_runs(self, run_id: Optional[int] = None, status: str = "stopped") -> None:
+        """Cierra corridas que quedaron en 'running' (proceso detenido a la fuerza)."""
+        sql = "UPDATE search_runs SET status = ?, finished_at = ? WHERE status = 'running'"
+        params: list = [status, _now()]
+        if run_id is not None:
+            sql += " AND id = ?"
+            params.append(run_id)
+        with self.conn:
+            self.conn.execute(sql, params)
+
+    def add_result(self, run_id: int, lead: LeadRecord, distance_km: Optional[float] = None) -> None:
+        row = _lead_row(lead)
+        row.update(run_id=run_id, distance_km=distance_km)
+        cols = ("run_id", *COLUMNS, "distance_km")
+        with self.conn:
+            self.conn.execute(
+                f"INSERT OR REPLACE INTO run_results ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)})",
+                row,
+            )
+
+    def list_runs(self, limit: int = 100) -> list[dict]:
+        rows = self.conn.execute(
+            """SELECT r.*, COUNT(rr.id) AS results_count
+               FROM search_runs r LEFT JOIN run_results rr ON rr.run_id = r.id
+               GROUP BY r.id ORDER BY r.id DESC LIMIT ?""",
+            (limit,),
+        )
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["categories"] = json.loads(d["categories"])
+            d["params"] = json.loads(d["params"] or "{}")
+            out.append(d)
+        return out
+
+    def run_results(self, run_id: int) -> list[dict]:
+        """Resultados de una búsqueda, con `saved=True` si ya están en Mis prospectos."""
+        rows = _clean_rows(self.conn.execute(
+            """SELECT rr.*, (l.id IS NOT NULL) AS saved
+               FROM run_results rr LEFT JOIN leads l ON l.id = rr.id
+               WHERE rr.run_id = ? ORDER BY rr.lead_score DESC, rr.reviews_count DESC""",
+            (run_id,),
+        ))
+        for r in rows:
+            r["saved"] = bool(r["saved"])
+        return rows
+
+    def save_results(self, run_id: int, ids: Iterable[str]) -> int:
+        """Copia resultados seleccionados de una búsqueda a Mis prospectos."""
+        ids = list(ids)
+        if not ids:
+            return 0
+        rows = self.conn.execute(
+            f"SELECT {', '.join(COLUMNS)} FROM run_results WHERE run_id = ? AND id IN ({', '.join('?' for _ in ids)})",
+            [run_id, *ids],
+        )
+        data = [dict(r) for r in rows]
+        self._upsert_rows(data)
+        return len(data)
+
+    def delete_run(self, run_id: int) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM run_results WHERE run_id = ?", (run_id,))
+            self.conn.execute("DELETE FROM search_runs WHERE id = ?", (run_id,))
+
+
+def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> None:
+    """Escribe los leads como 'xlsx' o 'csv' en una ruta o en un buffer binario."""
+    import pandas as pd
+
+    extra = [c for c in ("distance_km",) if rows and c in rows[0]]
+    df = pd.DataFrame(rows, columns=list(COLUMNS) + extra)
+    if fmt == "csv":
+        df.to_csv(target, index=False, encoding="utf-8-sig")
+    elif fmt == "xlsx":
+        with pd.ExcelWriter(target, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="leads")
+            ws = writer.sheets["leads"]
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            for idx, col in enumerate(df.columns, start=1):
+                longest = max([len(str(col))] + [len(str(v)) for v in df[col].head(500) if v is not None])
+                ws.column_dimensions[ws.cell(row=1, column=idx).column_letter].width = min(max(10, longest + 2), 60)
+    else:
+        raise ValueError(f"Formato no soportado: '{fmt}'. Usá xlsx o csv")
+
+
+def export_leads(rows: list[dict], output: Path) -> Path:
+    """Exporta a .xlsx o .csv según la extensión del archivo de salida."""
+    output = Path(output)
+    fmt = output.suffix.lower().lstrip(".")
+    if fmt not in ("xlsx", "csv"):
+        raise ValueError(f"Formato no soportado: '.{fmt}'. Usá .xlsx o .csv")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    write_leads(rows, output, fmt)
+    return output
+
+
+def leads_to_bytes(rows: list[dict], fmt: str) -> bytes:
+    buffer = io.BytesIO()
+    write_leads(rows, buffer, fmt)
+    return buffer.getvalue()

@@ -1,0 +1,21 @@
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true
+port = 8501
+
+# Identidad visual de Local Prospect Radar (ver assets/manual_de_estilo.webp)
+[theme]
+base = "light"
+primaryColor = "#0A2A66"            # Azul Marino: acciones principales
+backgroundColor = "#FFFFFF"         # Blanco
+secondaryBackgroundColor = "#F4F6F8" # Gris Claro: fondos de inputs y tarjetas
+textColor = "#0A2A66"
+linkColor = "#0A2A66"
+borderColor = "#E3E8EF"
+showWidgetBorder = true
+baseRadius = "0.75rem"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"
+headingFont = "Montserrat:https://fonts.googleapis.com/css2?family=Montserrat:wght@700;800&display=swap"
+chartCategoricalColors = ["#0A2A66", "#FF7A1A", "#22C7BE", "#8A9BB8", "#FFB27A", "#8FE3DE"]
