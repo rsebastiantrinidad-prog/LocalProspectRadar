@@ -79,6 +79,10 @@ def scrape(
     step_km: float = typer.Option(GRID_STEP_KM, help="Separación entre puntos de la grilla (km)."),
     zoom: int = typer.Option(DEFAULT_ZOOM, help="Zoom de Maps para cada punto de la grilla."),
     limit: int = typer.Option(50, help="Máximo de resultados por búsqueda. 0 = sin límite."),
+    reputation: bool = typer.Option(
+        True, "--reputation/--no-reputation",
+        help="Leer de cada negocio el histograma de estrellas, los temas y las reseñas visibles (suma ~3-5 s por negocio).",
+    ),
     save_all: bool = typer.Option(
         False, "--save-all", help="Además de registrar los resultados, guardarlos todos en Mis prospectos."
     ),
@@ -153,6 +157,8 @@ def scrape(
                 box = _parse_bbox(bbox)
                 points: list[Optional[GeoPoint]] = list(grid_from_bbox(*box, step_km=step_km))
                 in_area = lambda la, lo: box[0] <= la <= box[1] and box[2] <= lo <= box[3]  # noqa: E731
+                if lat is not None:  # cuadrado centrado en una coordenada: sirve para medir distancias
+                    center = GeoPoint(lat, lon)
                 log.info("Filtro de zona: bounding box %s", bbox)
             elif lat is not None or radius_km > 0:
                 center = GeoPoint(lat, lon) if lat is not None else resolve_location(page, location)
@@ -193,7 +199,7 @@ def scrape(
                     log.info("[%d/%d] %s · %s", search_no, total_searches, category, url)
                     want = int(min(quota - saved_in_category, remaining_total - saved, MAX_FEED_RESULTS))
                     try:
-                        for raw in scrape_search(page, url, want, dedup.has_place, in_area):
+                        for raw in scrape_search(page, url, want, dedup.has_place, in_area, with_reputation=reputation):
                             if in_area and raw.latitude is not None and not in_area(raw.latitude, raw.longitude):
                                 log.info("Fuera de la zona, descartado: %s", raw.name)
                                 continue
@@ -209,14 +215,18 @@ def scrape(
                                 round(haversine_km(center, GeoPoint(lead.latitude, lead.longitude)), 3)
                                 if center is not None and lead.latitude is not None else None
                             )
+                            if raw.reputation is not None:  # antes del resultado: así llega completo al cliente
+                                db.save_reputation(lead.id, raw.reputation)
                             db.add_result(run_id, lead, distance)
                             if save_all:
                                 db.upsert(lead)
                             saved += 1
                             saved_in_category += 1
+                            neg = raw.reputation.negative_ratio if raw.reputation else None
                             log.info(
-                                "  + %-40s score=%3d web=%-13s reseñas=%d",
+                                "  + %-40s score=%3d web=%-13s reseñas=%d%s",
                                 lead.name[:40], lead.lead_score, lead.website_type.value, lead.reviews_count,
+                                f" quejas={neg:.0%}" if neg is not None else "",
                             )
                             if saved_in_category >= quota or saved >= remaining_total or stop_requested():
                                 break

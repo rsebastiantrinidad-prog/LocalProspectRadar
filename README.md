@@ -47,11 +47,23 @@ Queda en http://127.0.0.1:8000 (solo local) y la documentación interactiva en h
 | `GET /api/prospects`, `POST /api/prospects/remove`, `GET /api/prospects/export` | Mis prospectos |
 | `GET /api/active` | Búsqueda en curso (para reengancharse tras recargar la página) |
 | `GET /api/logs`, `GET /api/logs/tail` | Visor de logs |
+| `GET /api/sector?run_ids=1,2` | **Análisis básico del sector** (sin costo ni IA): digitalización, reputación, rubros, temas y candidatos a dolor |
+| `GET /api/integrations` | Qué claves están configuradas (Apify, Groq). Nunca devuelve las claves |
 | `GET /api/config`, `GET /api/stats`, `GET /api/health` | Valores por defecto, métricas y estado |
 
 Las búsquedas corren en un proceso aparte (la misma CLI de siempre), así que Playwright no comparte
 el servidor y la búsqueda sobrevive a una recarga de la página. El log de la API queda en `logs/api.log`.
 Streamlit sigue funcionando en paralelo mientras se construye el nuevo frontend.
+
+## Zona y reputación
+
+- **Zona:** se busca desde una **coordenada** (pegada de Google Maps) con un **círculo** (`radius_km`) o un **cuadrado** (`side_km`, lado centrado en el punto). También hay rectángulo (`bbox`) y texto.
+- **Ratio de recomendación:** cada negocio trae su **histograma de estrellas** (cuántas reseñas de 1★ a 5★), de donde salen el **ratio de quejas** (1-2★) y el **ratio de recomendación** (4-5★), más hasta 10 **temas** que Google extrae de todas las reseñas y las pocas reseñas visibles. Suma ~3 s por negocio; se puede apagar con `with_reputation: false` (CLI: `--no-reputation`).
+- **Sin sesión de Google solo se ven 5 reseñas.** Ordenar, buscar o pedir más exige iniciar sesión y no se esquiva. Para leer reseñas completas se usa un proveedor externo (Apify) en el análisis profundo del sector.
+
+## Claves de API (`.env`)
+
+Copiá `.env.example` como `.env` y completá `APIFY_TOKEN`, `GROQ_API_KEY` y `GROQ_MODEL`. El archivo está en `.gitignore` y **no se sube a git**. No pegues claves en chats ni en el código.
 
 ## Logs
 
@@ -115,6 +127,8 @@ gmaps_scraper/
 │   └── deduplicator.py   # IDs, normalización de teléfono/nombre, feature id de Maps
 ├── storage/
 │   └── database.py       # SQLite (historial de búsquedas, prospectos) + exportación .xlsx/.csv
+├── analysis/             # Análisis básico del sector
+├── settings.py           # Claves de API desde .env
 ├── api/                  # API FastAPI: rutas, esquemas y ejecución de búsquedas con progreso (SSE)
 ├── progress.py           # Traduce el log de la CLI a eventos de progreso
 ├── zone.py               # Descripción de zona y rubros, compartidos por la CLI y la API

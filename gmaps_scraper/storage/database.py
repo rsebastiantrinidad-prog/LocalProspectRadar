@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, Iterable, Optional, Union
 
-from gmaps_scraper.models import LeadRecord, WebsiteType
+from gmaps_scraper.models import LeadRecord, Reputation, SampleReview, WebsiteType
 
 COLUMNS = (
     "id", "name", "query_category", "detected_category", "address", "phone",
@@ -67,6 +67,16 @@ CREATE TABLE IF NOT EXISTS run_results (
     PRIMARY KEY (run_id, id)
 );
 CREATE INDEX IF NOT EXISTS idx_run_results_run ON run_results (run_id);
+
+-- Reputación por negocio (mismo id que el lead): histograma, temas y reseñas visibles sin sesión.
+-- Va aparte para que sirva tanto a los resultados de una búsqueda como a Mis prospectos.
+CREATE TABLE IF NOT EXISTS reputation (
+    id         TEXT PRIMARY KEY,
+    stars      TEXT NOT NULL,                 -- JSON: cantidad de reseñas por estrella (1 a 5)
+    topics     TEXT NOT NULL DEFAULT '[]',    -- JSON: lista de pares tema / cantidad
+    reviews    TEXT NOT NULL DEFAULT '[]',    -- JSON: reseñas de muestra (estrellas, fecha, texto, respuesta del dueño)
+    updated_at TEXT NOT NULL
+);
 """
 
 NO_WEBSITE_TYPES = (WebsiteType.NONE, WebsiteType.SOCIAL_MEDIA, WebsiteType.AGGREGATOR)
@@ -82,6 +92,14 @@ def _lead_row(lead: LeadRecord) -> dict:
     data["is_claimed"] = int(lead.is_claimed)
     data["scraped_at"] = lead.scraped_at.isoformat()
     return {c: data[c] for c in COLUMNS}
+
+
+def _reputation_from_row(row: sqlite3.Row) -> Reputation:
+    return Reputation(
+        stars={int(k): v for k, v in json.loads(row["stars"]).items()},
+        topics=[(t, c) for t, c in json.loads(row["topics"])],
+        reviews=[SampleReview(**r) for r in json.loads(row["reviews"])],
+    )
 
 
 def _clean_rows(rows: Iterable[sqlite3.Row]) -> list[dict]:
@@ -159,7 +177,7 @@ class LeadDatabase:
         if limit:
             sql += " LIMIT ?"
             params.append(limit)
-        return _clean_rows(self.conn.execute(sql, params))
+        return self._attach_reputation(_clean_rows(self.conn.execute(sql, params)))
 
     def stats(self) -> dict:
         total, avg = self.conn.execute(
@@ -174,6 +192,42 @@ class LeadDatabase:
             ).fetchall()
         )
         return {"total": total, "avg_score": round(avg, 1), "by_type": by_type, "by_category": by_category}
+
+    # ------------------------------------------------------------------ Reputación
+
+    def save_reputation(self, lead_id: str, rep: Reputation) -> None:
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO reputation (id, stars, topics, reviews, updated_at) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET stars = excluded.stars, topics = excluded.topics,
+                       reviews = excluded.reviews, updated_at = excluded.updated_at""",
+                (
+                    lead_id,
+                    json.dumps({str(k): v for k, v in rep.stars.items()}),
+                    json.dumps([[t, c] for t, c in rep.topics], ensure_ascii=False),
+                    json.dumps([r.model_dump() for r in rep.reviews], ensure_ascii=False),
+                    _now(),
+                ),
+            )
+
+    def get_reputations(self, ids: Iterable[str]) -> dict[str, Reputation]:
+        ids = list(dict.fromkeys(ids))
+        out: dict[str, Reputation] = {}
+        for i in range(0, len(ids), 500):  # SQLite limita la cantidad de parámetros por consulta
+            chunk = ids[i:i + 500]
+            rows = self.conn.execute(
+                f"SELECT * FROM reputation WHERE id IN ({', '.join('?' for _ in chunk)})", chunk
+            )
+            out.update({r["id"]: _reputation_from_row(r) for r in rows})
+        return out
+
+    def _attach_reputation(self, rows: list[dict]) -> list[dict]:
+        """Agrega `reputation` (dict público o None) a cada fila, con una sola consulta."""
+        reps = self.get_reputations(r["id"] for r in rows)
+        for r in rows:
+            rep = reps.get(r["id"])
+            r["reputation"] = rep.to_public() if rep else None
+        return rows
 
     # ------------------------------------------------------------------ Búsquedas y resultados
 
@@ -259,7 +313,7 @@ class LeadDatabase:
         ))
         for r in rows:
             r["saved"] = bool(r["saved"])
-        return rows
+        return self._attach_reputation(rows)
 
     def new_run_results(self, run_id: int, after_rowid: int = 0) -> list[dict]:
         """Resultados agregados a una búsqueda después de `after_rowid` (para el progreso en vivo).
@@ -274,7 +328,7 @@ class LeadDatabase:
         ))
         for r in rows:
             r["saved"] = bool(r["saved"])
-        return rows
+        return self._attach_reputation(rows)
 
     def save_results(self, run_id: int, ids: Iterable[str]) -> int:
         """Copia resultados seleccionados de una búsqueda a Mis prospectos."""
@@ -301,6 +355,15 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
 
     extra = [c for c in ("distance_km",) if rows and c in rows[0]]
     df = pd.DataFrame(rows, columns=list(COLUMNS) + extra)
+    if rows and any(r.get("reputation") for r in rows):
+        for stars in range(1, 6):
+            df[f"resenas_{stars}_estrellas"] = [(r.get("reputation") or {}).get("stars", {}).get(str(stars)) for r in rows]
+        df["ratio_quejas"] = [(r.get("reputation") or {}).get("negative_ratio") for r in rows]
+        df["ratio_recomendacion"] = [(r.get("reputation") or {}).get("positive_ratio") for r in rows]
+        df["temas"] = [
+            ", ".join(f"{t['topic']} ({t['count']})" for t in (r.get("reputation") or {}).get("topics", []))
+            for r in rows
+        ]
     if fmt == "csv":
         df.to_csv(target, index=False, encoding="utf-8-sig")
     elif fmt == "xlsx":

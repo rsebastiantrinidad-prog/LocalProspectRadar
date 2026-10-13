@@ -119,6 +119,14 @@ def parse_coordinate(text: str) -> GeoPoint:
     return GeoPoint(lat, lon)
 
 
+def bbox_from_center(lat: float, lon: float, side_km: float) -> tuple[float, float, float, float]:
+    """Cuadrado de `side_km` de lado centrado en (lat, lon): (min_lat, max_lat, min_lon, max_lon)."""
+    if side_km <= 0:
+        raise ValueError("El lado del cuadrado debe ser mayor que 0")
+    dlat, dlon = _deg_steps(lat, side_km / 2)
+    return (round(lat - dlat, 6), round(lat + dlat, 6), round(lon - dlon, 6), round(lon + dlon, 6))
+
+
 def build_search_url(query: str, point: Optional[GeoPoint] = None, zoom: int = DEFAULT_ZOOM) -> str:
     url = f"{MAPS_BASE_URL}/search/{quote_plus(query)}"
     if point is not None:

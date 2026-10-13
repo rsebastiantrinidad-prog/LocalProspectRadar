@@ -37,8 +37,10 @@ from gmaps_scraper.config import (
     MAX_FEED_RESULTS,
     RUNS_DIR,
 )
+from gmaps_scraper.analysis.sector import analyze_sector
 from gmaps_scraper.logging_setup import setup_logging
 from gmaps_scraper.progress import WEB_LABELS
+from gmaps_scraper.settings import get_setting, is_configured
 from gmaps_scraper.storage.database import LeadDatabase, leads_to_bytes
 
 log = logging.getLogger("gmaps_scraper.api")
@@ -61,12 +63,17 @@ def _download(data: bytes, fmt: str, stem: str) -> Response:
 
 
 def _filter_rows(
-    rows: list[dict], min_score: int, only_no_web: bool, category: Optional[str], saved: Optional[bool]
+    rows: list[dict], min_score: int, only_no_web: bool, category: Optional[str], saved: Optional[bool],
+    min_negative_ratio: Optional[float] = None,
 ) -> list[dict]:
     out = []
     for r in rows:
         if r["lead_score"] < min_score:
             continue
+        if min_negative_ratio is not None:
+            ratio = (r.get("reputation") or {}).get("negative_ratio")
+            if ratio is None or ratio < min_negative_ratio:
+                continue
         if only_no_web and r["website_type"] == "custom_domain":
             continue
         if category and r["query_category"].lower() != category.lower():
@@ -152,6 +159,14 @@ def create_app(
             "limits": {"max_results": 5000, "max_radius_km": 50, "max_feed_results": MAX_FEED_RESULTS,
                        "min_step_km": 0.3, "max_step_km": 5},
             "website_labels": WEB_LABELS,
+        }
+
+    @app.get("/api/integrations", tags=["general"])
+    def integrations() -> dict:
+        """Qué servicios externos están configurados (nunca devuelve las claves)."""
+        return {
+            "apify": {"configured": is_configured("APIFY_TOKEN")},
+            "groq": {"configured": is_configured("GROQ_API_KEY"), "model": get_setting("GROQ_MODEL")},
         }
 
     @app.get("/api/stats", response_model=StatsOut, tags=["prospectos"])
@@ -261,11 +276,14 @@ def create_app(
         only_no_web: bool = False,
         category: Optional[str] = None,
         saved: Optional[bool] = None,
+        min_negative_ratio: Optional[float] = Query(
+            None, ge=0, le=1, description="Solo negocios cuyo ratio de reseñas de 1-2 estrellas llegue a este valor."
+        ),
     ) -> list[dict]:
         with open_db() as db:
             require_run(db, run_id)
             rows = db.run_results(run_id)
-        return _filter_rows(rows, min_score, only_no_web, category, saved)
+        return _filter_rows(rows, min_score, only_no_web, category, saved, min_negative_ratio)
 
     @app.post("/api/searches/{run_id}/save", response_model=SavedOut, tags=["búsquedas"])
     def save_results(run_id: int, body: IdsIn) -> SavedOut:
@@ -293,6 +311,39 @@ def create_app(
             wanted = {i for i in ids.split(",") if i}
             rows = [r for r in rows if r["id"] in wanted]
         return _download(leads_to_bytes(rows, format), format, f"busqueda_{run_id}")
+
+    # ------------------------------------------------------------------ sector
+
+    @app.get("/api/sector", tags=["sector"])
+    def sector_basic(
+        run_ids: str = Query(..., description="IDs de búsquedas separados por coma (se unen sin repetir negocios)."),
+        category: Optional[str] = None,
+        high_complaint: float = Query(0.25, ge=0, le=1, description="Desde qué ratio de quejas es 'muy quejado'."),
+        min_reviews: int = Query(30, ge=1, description="Mínimo de reseñas para considerar el ratio confiable."),
+    ) -> dict:
+        """Análisis básico del sector: digitalización, reputación, rubros y temas. Sin costo ni IA."""
+        try:
+            ids = list(dict.fromkeys(int(x) for x in run_ids.split(",") if x.strip()))
+        except ValueError:
+            raise HTTPException(422, "run_ids debe ser una lista de números separados por coma")
+        if not ids:
+            raise HTTPException(422, "Indicá al menos una búsqueda")
+        rows: dict[str, dict] = {}
+        runs = []
+        with open_db() as db:
+            for run_id in ids:
+                run = require_run(db, run_id)
+                runs.append({"id": run["id"], "zone": run["zone"], "categories": run["categories"],
+                             "results_count": run["results_count"]})
+                for r in db.run_results(run_id):
+                    rows.setdefault(r["id"], r)  # un negocio en varias búsquedas cuenta una vez
+        data = list(rows.values())
+        if category:
+            data = [r for r in data if r["query_category"].lower() == category.lower()]
+        return {
+            "runs": runs, "category": category,
+            "analysis": analyze_sector(data, high_complaint=high_complaint, min_reviews=min_reviews),
+        }
 
     # ------------------------------------------------------------------ prospectos
 

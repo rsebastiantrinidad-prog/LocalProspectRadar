@@ -37,6 +37,8 @@ SELECTOR_TIMEOUT_MS = 15_000
 DETAIL_TIMEOUT_MS = 8_000
 DETAIL_STABLE_INTERVAL_MS = 600  # pausa entre lecturas del panel hasta que se estabilice
 DETAIL_STABLE_READS = 5
+REPUTATION_TIMEOUT_MS = 6_000  # espera de las reseñas al abrir la pestaña de opiniones
+REPUTATION_TAB_TIMEOUT_MS = 5_000  # espera de la pestaña misma: aparece un instante después de la ficha
 SCROLL_PAUSE_MS = 1_500
 
 # --- Resiliencia ---

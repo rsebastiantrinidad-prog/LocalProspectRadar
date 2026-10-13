@@ -6,7 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 from gmaps_scraper.config import DEFAULT_ZOOM, GRID_STEP_KM
-from gmaps_scraper.core.grid import GeoPoint, parse_coordinate
+from gmaps_scraper.core.grid import GeoPoint, bbox_from_center, parse_coordinate
 from gmaps_scraper.zone import describe_zone, normalize_categories, run_params
 
 
@@ -18,7 +18,11 @@ class ZoneIn(BaseModel):
     coord: Optional[str] = Field(
         None, description="Coordenada pegada desde Google Maps: '-31.42, -64.18', un link de Maps o grados/min/seg."
     )
+    shape: Literal["circle", "square"] = Field(
+        "circle", description="Con una coordenada: círculo (usa radius_km) o cuadrado (usa side_km)."
+    )
     radius_km: float = Field(0, ge=0, le=50, description="0 = una sola búsqueda, sin barrido en grilla.")
+    side_km: Optional[float] = Field(None, gt=0, le=100, description="Lado del cuadrado, centrado en la coordenada.")
     bbox: Optional[tuple[float, float, float, float]] = Field(
         None, description="min_lat, max_lat, min_lon, max_lon"
     )
@@ -33,6 +37,8 @@ class ZoneIn(BaseModel):
             if not (self.coord or "").strip():
                 raise ValueError("Indicá la coordenada central.")
             parse_coordinate(self.coord)  # ValueError con mensaje claro si no se reconoce
+            if self.shape == "square" and not self.side_km:
+                raise ValueError("Indicá el lado del cuadrado (side_km).")
         else:
             if self.bbox is None:
                 raise ValueError("Indicá el rectángulo (min_lat, max_lat, min_lon, max_lon).")
@@ -47,6 +53,17 @@ class ZoneIn(BaseModel):
     def center(self) -> Optional[GeoPoint]:
         return parse_coordinate(self.coord) if self.mode == "coord" and self.coord else None
 
+    @property
+    def is_square(self) -> bool:
+        return self.mode == "coord" and self.shape == "square"
+
+    @property
+    def effective_bbox(self) -> Optional[tuple[float, float, float, float]]:
+        """El rectángulo a buscar: el indicado, o el cuadrado calculado alrededor de la coordenada."""
+        if self.is_square and self.center and self.side_km:
+            return bbox_from_center(self.center.lat, self.center.lon, self.side_km)
+        return self.bbox if self.mode == "bbox" else None
+
 
 class SearchIn(BaseModel):
     categories: list[str] = Field(
@@ -56,6 +73,9 @@ class SearchIn(BaseModel):
     limit: int = Field(50, ge=0, le=5000, description="Máximo de resultados de la búsqueda. 0 = sin límite.")
     step_km: float = Field(GRID_STEP_KM, ge=0.3, le=5, description="Separación entre puntos de la grilla.")
     zoom: int = Field(DEFAULT_ZOOM, ge=12, le=18)
+    with_reputation: bool = Field(
+        True, description="Leer de cada negocio el histograma de estrellas, los temas y las reseñas visibles."
+    )
     show_browser: bool = False
     verbose: bool = False
 
@@ -63,36 +83,46 @@ class SearchIn(BaseModel):
         return normalize_categories(self.categories)
 
     def _bbox_text(self) -> Optional[str]:
-        return ",".join(str(v) for v in self.zone.bbox) if self.zone.bbox else None
+        box = self.zone.effective_bbox
+        return ",".join(str(v) for v in box) if box else None
 
     def zone_label(self) -> str:
         c = self.zone.center
+        if self.zone.is_square and c:
+            return f"Cuadrado de {self.zone.side_km:g} km alrededor de {c.lat:.6f}, {c.lon:.6f}"
         return describe_zone(
             self.zone.location, c.lat if c else None, c.lon if c else None, self.zone.radius_km, self._bbox_text()
         )
 
     def params(self) -> dict:
         c = self.zone.center
-        return run_params(
-            limit=self.limit, radius_km=self.zone.radius_km, step_km=self.step_km, zoom=self.zoom,
-            location=self.zone.location, lat=c.lat if c else None, lon=c.lon if c else None,
+        params = run_params(
+            limit=self.limit, radius_km=0.0 if self.zone.is_square else self.zone.radius_km, step_km=self.step_km,
+            zoom=self.zoom, location=self.zone.location, lat=c.lat if c else None, lon=c.lon if c else None,
             bbox=self._bbox_text(),
         )
+        params.update(shape=self.zone.shape if self.zone.mode == "coord" else None, side_km=self.zone.side_km)
+        return params
 
     def to_cli_args(self) -> list[str]:
         """Argumentos de `gmaps_scraper.main scrape` equivalentes a esta búsqueda."""
         args: list[str] = []
         for cat in self.resolved_categories():
             args += ["--category", cat]
+        radius = 0.0 if self.zone.is_square else self.zone.radius_km
         args += ["--limit", str(self.limit), "--step-km", str(self.step_km), "--zoom", str(self.zoom),
-                 "--radius-km", str(self.zone.radius_km)]
+                 "--radius-km", str(radius)]
         c = self.zone.center
         if self.zone.mode == "text":
             args += ["--location", self.zone.location or ""]
+        elif self.zone.is_square:  # cuadrado: rectángulo + centro (para medir distancias)
+            args += ["--bbox", self._bbox_text() or "", "--lat", repr(c.lat), "--lon", repr(c.lon)]
         elif c is not None:
             args += ["--lat", repr(c.lat), "--lon", repr(c.lon)]
         else:
             args += ["--bbox", self._bbox_text() or ""]
+        if not self.with_reputation:
+            args.append("--no-reputation")
         if self.show_browser:
             args.append("--show-browser")
         if self.verbose:
@@ -109,6 +139,29 @@ class SearchOut(BaseModel):
     zone: str
     params: dict
     results_count: int = 0
+
+
+class TopicOut(BaseModel):
+    topic: str
+    count: int
+
+
+class SampleReviewOut(BaseModel):
+    stars: Optional[int] = None
+    date: Optional[str] = None
+    text: Optional[str] = None
+    owner_replied: bool = False
+
+
+class ReputationOut(BaseModel):
+    """Lo que un visitante anónimo ve de las reseñas de un negocio (ver gmaps_scraper.core.reputation)."""
+
+    stars: dict[str, int] = Field(description="Cantidad de reseñas por estrella, claves '1' a '5'.")
+    total: int
+    negative_ratio: Optional[float] = Field(None, description="Proporción de reseñas de 1 y 2 estrellas.")
+    positive_ratio: Optional[float] = Field(None, description="Proporción de reseñas de 4 y 5 estrellas.")
+    topics: list[TopicOut] = []
+    reviews: list[SampleReviewOut] = []
 
 
 class LeadOut(BaseModel):
@@ -131,6 +184,7 @@ class LeadOut(BaseModel):
     scraped_at: str
     distance_km: Optional[float] = None
     saved: Optional[bool] = Field(None, description="Solo en resultados: ya está en Mis prospectos.")
+    reputation: Optional[ReputationOut] = None
 
 
 class IdsIn(BaseModel):

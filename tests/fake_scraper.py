@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gmaps_scraper.models import LeadRecord, WebsiteType  # noqa: E402
+from gmaps_scraper.models import LeadRecord, Reputation, SampleReview, WebsiteType  # noqa: E402
 from gmaps_scraper.storage.database import LeadDatabase  # noqa: E402
 
 
@@ -29,6 +29,7 @@ def main() -> int:
     ap.add_argument("--delay", type=float, default=0.1)
     ap.add_argument("--ignore-stop", action="store_true")
     ap.add_argument("--crash", action="store_true")
+    ap.add_argument("--no-reputation", dest="reputation", action="store_false")
     args = ap.parse_args()
 
     ext = "gmaps_scraper.core.extractor"
@@ -55,11 +56,20 @@ def main() -> int:
         log(f"Abriendo ficha {i}/{args.n}: Negocio {i}", name=ext)
         time.sleep(args.delay)
         lead = LeadRecord(
-            id=f"fake-{args.run_id}-{i}", name=f"Negocio {i}", query_category="peluquerias",
+            id=f"fake-{i}", name=f"Negocio {i}", query_category="peluquerias",
             website_type=WebsiteType.NONE if i % 2 else WebsiteType.CUSTOM_DOMAIN,
             lead_score=100 - i, reviews_count=10 * i, latitude=-31.0 + i / 1000, longitude=-64.0,
             phone=f"351000{i:04d}", address=f"Calle {i}",
         )
+        if args.reputation:
+            db.save_reputation(lead.id, Reputation(
+                stars={1: 10 * i, 2: i, 3: 2, 4: 5, 5: 60 - 5 * i},
+                topics=[("teléfono", 3 * i), ("recepcionista", 2)],
+                reviews=[
+                    SampleReview(stars=1, date="Hace 2 meses", text="Nunca atienden el teléfono.", owner_replied=False),
+                    SampleReview(stars=5, date="Hace 1 año", text="Excelente atención.", owner_replied=True),
+                ],
+            ))
         db.add_result(args.run_id, lead, distance_km=round(0.1 * i, 3))
         log(f"  + {lead.name:<40} score={lead.lead_score:3d} web={lead.website_type.value:<13} "
             f"reseñas={lead.reviews_count}")

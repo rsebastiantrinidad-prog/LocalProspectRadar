@@ -216,7 +216,9 @@ def test_sse_streams_progress_and_results(make_client):
 def test_sse_late_subscriber_gets_snapshot_and_finished_run_closes(make_client):
     client = make_client(n=12, delay=0.3)  # ~3.6 s: margen de sobra para conectarse a mitad de camino
     run_id = start(client)["id"]
-    wait_until(lambda: len(client.get(f"/api/searches/{run_id}/results").json()) >= 1, what="primer resultado")
+    # Se espera al estado del servidor (no a la base): el servidor ve los resultados en su siguiente lectura
+    wait_until(lambda: (client.get("/api/active").json()["active"] or {}).get("results", 0) >= 1,
+               what="primer resultado visto por el servidor")
     events = read_sse(client, run_id)  # se conecta a mitad de la búsqueda
     snapshot = events[0][1]
     assert snapshot["results"] >= 1 and snapshot["activity"], "debe traer el estado y la actividad previa"

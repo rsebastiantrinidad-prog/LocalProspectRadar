@@ -27,6 +27,8 @@ from gmaps_scraper.config import (
 )
 from gmaps_scraper.core.browser import retry
 from gmaps_scraper.core.grid import GeoPoint
+from gmaps_scraper.core.reputation import read_reputation
+from gmaps_scraper.models import Reputation
 from gmaps_scraper.pipeline.deduplicator import extract_place_key
 
 log = logging.getLogger(__name__)
@@ -113,6 +115,7 @@ class RawPlace:
     is_claimed: bool = False
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+    reputation: Optional[Reputation] = None
 
 
 # ---------------------------------------------------------------------------
@@ -383,17 +386,30 @@ def _parse_current_detail(page: Page, maps_url: str, fallback_name: str) -> Opti
     return build_raw_place(data, maps_url=maps_url, fallback_name=fallback_name, page_url=page.url)
 
 
-def _open_in_new_tab(page: Page, card: Card) -> Optional[RawPlace]:
+def _attach_reputation(page: Page, place: Optional[RawPlace]) -> None:
+    """Lee la reputación de la ficha abierta en `page`; un fallo acá no descarta el negocio."""
+    if place is None:
+        return
+    try:
+        place.reputation = read_reputation(page, place.reviews_count)
+    except (PlaywrightTimeout, PlaywrightError) as exc:
+        log.warning("No se pudo leer la reputación de '%s': %s", place.name, exc)
+
+
+def _open_in_new_tab(page: Page, card: Card, with_reputation: bool = False) -> Optional[RawPlace]:
     tab = page.context.new_page()
     try:
         _goto(tab, card.href)
         _wait_for_detail(tab, card)
-        return _parse_current_detail(tab, card.href, card.name)
+        place = _parse_current_detail(tab, card.href, card.name)
+        if with_reputation:
+            _attach_reputation(tab, place)
+        return place
     finally:
         tab.close()
 
 
-def open_card(page: Page, card: Card) -> Optional[RawPlace]:
+def open_card(page: Page, card: Card, with_reputation: bool = False) -> Optional[RawPlace]:
     """Click en la tarjeta para abrir el panel lateral; si falla, abre la ficha en otra pestaña."""
     link = page.locator(f"{FEED} a[href={json.dumps(card.href, ensure_ascii=False)}]").first
 
@@ -404,18 +420,23 @@ def open_card(page: Page, card: Card) -> Optional[RawPlace]:
 
     try:
         retry(click_and_wait, label=f"abrir '{card.name}'")
-        return _parse_current_detail(page, card.href, card.name)
+        place = _parse_current_detail(page, card.href, card.name)
     except (PlaywrightTimeout, PlaywrightError) as exc:
         log.warning("No se pudo abrir '%s' desde el feed (%s); reintentando en pestaña nueva", card.name, exc)
+    else:
+        if with_reputation:
+            _attach_reputation(page, place)
+        return place
     try:
-        return _open_in_new_tab(page, card)
+        return _open_in_new_tab(page, card, with_reputation)
     except (PlaywrightTimeout, PlaywrightError) as exc:
         log.error("Se descarta '%s': %s", card.name, exc)
         return None
 
 
 def scrape_search(
-    page: Page, url: str, want: int, is_known: Callable[[str], bool], in_area: Optional[AreaFilter] = None
+    page: Page, url: str, want: int, is_known: Callable[[str], bool], in_area: Optional[AreaFilter] = None,
+    with_reputation: bool = False,
 ) -> Iterator[RawPlace]:
     """Abre una URL de búsqueda y va emitiendo los lugares nuevos (y dentro de la zona) que encuentra."""
     kind = open_search(page, url)
@@ -425,6 +446,8 @@ def scrape_search(
     if kind == "place":  # Maps redirigió directo a una ficha única
         place = _parse_current_detail(page, page.url, "")
         if place and not is_known(page.url):
+            if with_reputation:
+                _attach_reputation(page, place)
             yield place
         return
 
@@ -434,7 +457,7 @@ def scrape_search(
         if _should_stop():
             return
         log.info("Abriendo ficha %d/%d: %s", i, len(cards), card.name)
-        place = open_card(page, card)
+        place = open_card(page, card, with_reputation)
         if place:
             yield place
         _pause(page)
