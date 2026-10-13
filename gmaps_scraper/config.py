@@ -6,6 +6,8 @@ DEFAULT_DB_PATH = BASE_DIR / "data" / "leads.db"
 
 # --- Logs ---
 LOG_DIR = BASE_DIR / "logs"
+RUNS_DIR = LOG_DIR / "runs"
+FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 LOG_MAX_BYTES = 2_000_000
 LOG_BACKUP_COUNT = 5
 

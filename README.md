@@ -25,6 +25,34 @@ Doble click en `iniciar_ui.bat` (o `.venv\Scripts\python.exe -m streamlit run ap
 - **Mis prospectos**: solo lo que elegiste guardar. Filtros, exportación a Excel/CSV, mapa y opción de quitar prospectos (siguen disponibles en el historial).
 - **Logs**: visor de los archivos de log con filtro de errores/advertencias y descarga.
 
+## API (FastAPI)
+
+Es la base del nuevo frontend: expone el motor por HTTP, con progreso en vivo.
+
+```powershell
+.venv\Scripts\python.exe -m gmaps_scraper.api          # o doble click en iniciar_api.bat
+```
+
+Queda en http://127.0.0.1:8000 (solo local) y la documentación interactiva en http://127.0.0.1:8000/docs.
+
+| Endpoint | Qué hace |
+|---|---|
+| `POST /api/searches` | Lanza una búsqueda (rubros, zona de texto / coordenada / rectángulo, límite). Una a la vez: si hay otra en curso responde 409 |
+| `GET /api/searches/{id}/events` | Progreso en vivo (SSE): `snapshot`, `progress`, `activity`, `result` y `done` |
+| `POST /api/searches/{id}/stop` | Detención ordenada: termina la ficha en curso y conserva lo encontrado |
+| `GET /api/searches`, `GET /api/searches/{id}`, `DELETE /api/searches/{id}` | Historial de búsquedas |
+| `GET /api/searches/{id}/results` | Resultados con filtros (`min_score`, `only_no_web`, `category`, `saved`) |
+| `POST /api/searches/{id}/save` | Guarda resultados elegidos en Mis prospectos |
+| `GET /api/searches/{id}/export` | Exporta resultados a `xlsx` o `csv` |
+| `GET /api/prospects`, `POST /api/prospects/remove`, `GET /api/prospects/export` | Mis prospectos |
+| `GET /api/active` | Búsqueda en curso (para reengancharse tras recargar la página) |
+| `GET /api/logs`, `GET /api/logs/tail` | Visor de logs |
+| `GET /api/config`, `GET /api/stats`, `GET /api/health` | Valores por defecto, métricas y estado |
+
+Las búsquedas corren en un proceso aparte (la misma CLI de siempre), así que Playwright no comparte
+el servidor y la búsqueda sobrevive a una recarga de la página. El log de la API queda en `logs/api.log`.
+Streamlit sigue funcionando en paralelo mientras se construye el nuevo frontend.
+
 ## Logs
 
 Todo queda en `logs/` (rotativos, 2 MB × 5 archivos, nivel DEBUG con tracebacks completos):
@@ -86,7 +114,10 @@ gmaps_scraper/
 │   ├── scoring.py        # Lead score según el PRD
 │   └── deduplicator.py   # IDs, normalización de teléfono/nombre, feature id de Maps
 ├── storage/
-│   └── database.py       # SQLite (upsert, filtros) + exportación .xlsx/.csv
+│   └── database.py       # SQLite (historial de búsquedas, prospectos) + exportación .xlsx/.csv
+├── api/                  # API FastAPI: rutas, esquemas y ejecución de búsquedas con progreso (SSE)
+├── progress.py           # Traduce el log de la CLI a eventos de progreso
+├── zone.py               # Descripción de zona y rubros, compartidos por la CLI y la API
 └── main.py               # CLI (scrape, export, stats)
 ```
 

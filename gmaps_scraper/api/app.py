@@ -1,0 +1,377 @@
+"""Aplicación FastAPI: búsquedas, resultados, prospectos, exportación, logs y progreso en vivo (SSE)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import AsyncIterator, Literal, Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from gmaps_scraper.api.runner import CommandBuilder, SearchRunner, default_command
+from gmaps_scraper.api.schemas import (
+    IdsIn,
+    LeadOut,
+    LogFileOut,
+    LogTailOut,
+    RemovedOut,
+    SavedOut,
+    SearchIn,
+    SearchOut,
+    StatsOut,
+)
+from gmaps_scraper.config import (
+    DEFAULT_CATEGORIES,
+    DEFAULT_DB_PATH,
+    DEFAULT_ZOOM,
+    FRONTEND_DIST,
+    GRID_STEP_KM,
+    LOG_DIR,
+    MAX_FEED_RESULTS,
+    RUNS_DIR,
+)
+from gmaps_scraper.logging_setup import setup_logging
+from gmaps_scraper.progress import WEB_LABELS
+from gmaps_scraper.storage.database import LeadDatabase, leads_to_bytes
+
+log = logging.getLogger("gmaps_scraper.api")
+
+PROBLEM_RE = re.compile(r"\b(WARNING|ERROR|CRITICAL)\b")
+LOG_LINE_START_RE = re.compile(r"^\d{2}:\d{2}:\d{2}|^\d{4}-\d{2}-\d{2}")
+MEDIA_TYPES = {
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "csv": "text/csv; charset=utf-8",
+}
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _download(data: bytes, fmt: str, stem: str) -> Response:
+    name = f"{stem}_{datetime.now():%Y%m%d_%H%M}.{fmt}"
+    return Response(data, media_type=MEDIA_TYPES[fmt], headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+def _filter_rows(
+    rows: list[dict], min_score: int, only_no_web: bool, category: Optional[str], saved: Optional[bool]
+) -> list[dict]:
+    out = []
+    for r in rows:
+        if r["lead_score"] < min_score:
+            continue
+        if only_no_web and r["website_type"] == "custom_domain":
+            continue
+        if category and r["query_category"].lower() != category.lower():
+            continue
+        if saved is not None and bool(r.get("saved")) != saved:
+            continue
+        out.append(r)
+    return out
+
+
+def _log_files(log_dir: Path) -> list[Path]:
+    files = list(log_dir.glob("*.log*")) + list((log_dir / "runs").glob("*.log"))
+    return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def create_app(
+    db_path: Path | str = DEFAULT_DB_PATH,
+    runs_dir: Path | str = RUNS_DIR,
+    log_dir: Path | str = LOG_DIR,
+    frontend_dir: Path | str = FRONTEND_DIST,
+    command_builder: CommandBuilder = default_command,
+    configure_logging: bool = True,
+    stop_grace_s: float = 30.0,
+    poll_s: float = 0.4,
+) -> FastAPI:
+    db_path, log_dir, frontend_dir = Path(db_path), Path(log_dir), Path(frontend_dir)
+    runner = SearchRunner(db_path, Path(runs_dir), command_builder, stop_grace_s=stop_grace_s, poll_s=poll_s)
+
+    def open_db() -> LeadDatabase:
+        return LeadDatabase(db_path)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if configure_logging:
+            setup_logging(log_name="api.log")
+        with open_db() as db:
+            db.mark_stale_runs(status="stopped")  # búsquedas que quedaron "en curso" de un apagado anterior
+        log.info("API lista · base: %s", db_path)
+        yield
+        await runner.shutdown()
+
+    app = FastAPI(title="Local Prospect Radar", version="0.1.0", lifespan=lifespan)
+    app.state.runner = runner
+    app.state.open_db = open_db
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],  # servidor de desarrollo del front
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def require_run(db: LeadDatabase, run_id: int) -> dict:
+        run = db.get_run(run_id)
+        if run is None:
+            raise HTTPException(404, f"No existe la búsqueda #{run_id}")
+        return run
+
+    def search_out(run: dict) -> SearchOut:
+        status, finished_at = run["status"], run["finished_at"]
+        current = runner.active
+        if current is not None and current.run_id == run["id"]:
+            # Mientras el runner no dio el proceso por terminado, la búsqueda sigue "en curso": así
+            # `status`, `/api/active` y `busy` nunca se contradicen (la base se cierra unos instantes antes).
+            status, finished_at = "running", None
+        return SearchOut(
+            id=run["id"], status=status, started_at=run["started_at"], finished_at=finished_at,
+            categories=run["categories"], zone=run["zone"], params=run["params"],
+            results_count=run["results_count"],
+        )
+
+    # ------------------------------------------------------------------ general
+
+    @app.get("/api/health", tags=["general"])
+    def health() -> dict:
+        return {"status": "ok", "busy": runner.active is not None}
+
+    @app.get("/api/config", tags=["general"])
+    def config() -> dict:
+        """Valores por defecto y listas que necesita el formulario de búsqueda."""
+        return {
+            "default_categories": list(DEFAULT_CATEGORIES),
+            "defaults": {"limit": 50, "step_km": GRID_STEP_KM, "zoom": DEFAULT_ZOOM, "radius_km": 2.0},
+            "limits": {"max_results": 5000, "max_radius_km": 50, "max_feed_results": MAX_FEED_RESULTS,
+                       "min_step_km": 0.3, "max_step_km": 5},
+            "website_labels": WEB_LABELS,
+        }
+
+    @app.get("/api/stats", response_model=StatsOut, tags=["prospectos"])
+    def stats() -> dict:
+        with open_db() as db:
+            return db.stats()
+
+    # ------------------------------------------------------------------ búsquedas
+
+    @app.get("/api/active", tags=["búsquedas"])
+    def active() -> dict:
+        """Búsqueda en curso (para reengancharse tras recargar la página), o `null`."""
+        run = runner.active
+        if run is None:
+            return {"active": None}
+        with open_db() as db:
+            info = db.get_run(run.run_id)
+        return {"active": runner.snapshot(run), "search": search_out(info) if info else None}
+
+    @app.post("/api/searches", response_model=SearchOut, status_code=201, tags=["búsquedas"])
+    async def start_search(body: SearchIn) -> SearchOut:
+        if runner.active is not None:
+            raise HTTPException(409, f"Ya hay una búsqueda en curso (#{runner.active.run_id}). Detenela o esperá a que termine.")
+        with open_db() as db:
+            run_id = db.create_run(body.resolved_categories(), body.zone_label(), body.params())
+        try:
+            runner.start(run_id, body.to_cli_args(), body.limit)
+        except Exception as exc:
+            log.exception("No se pudo lanzar la búsqueda #%d", run_id)
+            with open_db() as db:
+                db.finish_run(run_id, "error")
+            raise HTTPException(500, f"No se pudo iniciar la búsqueda: {exc}") from exc
+        with open_db() as db:
+            return search_out(require_run(db, run_id))
+
+    @app.get("/api/searches", response_model=list[SearchOut], tags=["búsquedas"])
+    def list_searches(limit: int = Query(100, ge=1, le=500)) -> list[SearchOut]:
+        with open_db() as db:
+            return [search_out(r) for r in db.list_runs(limit)]
+
+    @app.get("/api/searches/{run_id}", response_model=SearchOut, tags=["búsquedas"])
+    def get_search(run_id: int) -> SearchOut:
+        with open_db() as db:
+            return search_out(require_run(db, run_id))
+
+    @app.post("/api/searches/{run_id}/stop", tags=["búsquedas"], status_code=202)
+    def stop_search(run_id: int) -> dict:
+        """Detención ordenada: se conserva todo lo encontrado hasta ese momento."""
+        if not runner.request_stop(run_id):
+            raise HTTPException(409, f"La búsqueda #{run_id} no está en curso")
+        return {"stopping": True, "run_id": run_id}
+
+    @app.delete("/api/searches/{run_id}", status_code=204, tags=["búsquedas"])
+    def delete_search(run_id: int) -> Response:
+        """Borra la búsqueda y sus resultados del historial. No toca Mis prospectos."""
+        if runner.active is not None and runner.active.run_id == run_id:
+            raise HTTPException(409, "No se puede borrar una búsqueda en curso. Detenela primero.")
+        with open_db() as db:
+            require_run(db, run_id)
+            db.delete_run(run_id)
+        return Response(status_code=204)
+
+    @app.get("/api/searches/{run_id}/events", tags=["búsquedas"])
+    async def search_events(run_id: int, request: Request) -> StreamingResponse:
+        """Progreso en vivo (Server-Sent Events).
+
+        Eventos: `snapshot` (estado completo al conectar), `progress`, `activity`, `result` (negocio
+        completo, el mismo formato que `/results`) y `done`. Si la búsqueda ya terminó, se envía
+        `snapshot` con `finished: true` y `done`, y se cierra.
+        """
+        with open_db() as db:
+            run = require_run(db, run_id)
+
+        async def stream() -> AsyncIterator[str]:
+            current = runner.active
+            if current is None or current.run_id != run_id:
+                final = {"run_id": run_id, "status": run["status"], "results": run["results_count"]}
+                yield _sse("snapshot", {**final, "finished": True, "activity": []})
+                yield _sse("done", {**final, "stopped": run["status"] == "stopped"})
+                return
+            q = current.subscribe()  # primero suscribirse y después tomar la foto: no se pierde nada
+            try:
+                yield _sse("snapshot", runner.full_snapshot(current))
+                while True:
+                    try:
+                        event, data = await asyncio.wait_for(q.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        if await request.is_disconnected():
+                            return
+                        yield ": keepalive\n\n"
+                        continue
+                    yield _sse(event, data)
+                    if event == "done":
+                        return
+            finally:
+                current.unsubscribe(q)
+
+        return StreamingResponse(
+            stream(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/searches/{run_id}/results", response_model=list[LeadOut], tags=["búsquedas"])
+    def search_results(
+        run_id: int,
+        min_score: int = Query(0, ge=0, le=100),
+        only_no_web: bool = False,
+        category: Optional[str] = None,
+        saved: Optional[bool] = None,
+    ) -> list[dict]:
+        with open_db() as db:
+            require_run(db, run_id)
+            rows = db.run_results(run_id)
+        return _filter_rows(rows, min_score, only_no_web, category, saved)
+
+    @app.post("/api/searches/{run_id}/save", response_model=SavedOut, tags=["búsquedas"])
+    def save_results(run_id: int, body: IdsIn) -> SavedOut:
+        """Copia los resultados elegidos a Mis prospectos."""
+        with open_db() as db:
+            require_run(db, run_id)
+            n = db.save_results(run_id, body.ids)
+        log.info("Guardados %d resultados de la búsqueda #%d", n, run_id)
+        return SavedOut(saved=n)
+
+    @app.get("/api/searches/{run_id}/export", tags=["búsquedas"])
+    def export_results(
+        run_id: int,
+        format: Literal["xlsx", "csv"] = "xlsx",
+        ids: Optional[str] = Query(None, description="IDs separados por coma; vacío = todos."),
+        min_score: int = Query(0, ge=0, le=100),
+        only_no_web: bool = False,
+        category: Optional[str] = None,
+    ) -> Response:
+        with open_db() as db:
+            require_run(db, run_id)
+            rows = db.run_results(run_id)
+        rows = _filter_rows(rows, min_score, only_no_web, category, None)
+        if ids:
+            wanted = {i for i in ids.split(",") if i}
+            rows = [r for r in rows if r["id"] in wanted]
+        return _download(leads_to_bytes(rows, format), format, f"busqueda_{run_id}")
+
+    # ------------------------------------------------------------------ prospectos
+
+    @app.get("/api/prospects", response_model=list[LeadOut], tags=["prospectos"])
+    def list_prospects(
+        min_score: int = Query(0, ge=0, le=100),
+        only_no_web: bool = False,
+        category: Optional[str] = None,
+        limit: Optional[int] = Query(None, ge=1),
+    ) -> list[dict]:
+        with open_db() as db:
+            return db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category, limit=limit)
+
+    @app.post("/api/prospects/remove", response_model=RemovedOut, tags=["prospectos"])
+    def remove_prospects(body: IdsIn) -> RemovedOut:
+        """Quita prospectos de la lista. Siguen disponibles en el historial de búsquedas."""
+        with open_db() as db:
+            before = len(db.saved_ids())
+            db.delete_leads(body.ids)
+            removed = before - len(db.saved_ids())
+        log.info("Quitados %d prospectos", removed)
+        return RemovedOut(removed=removed)
+
+    @app.get("/api/prospects/export", tags=["prospectos"])
+    def export_prospects(
+        format: Literal["xlsx", "csv"] = "xlsx",
+        min_score: int = Query(0, ge=0, le=100),
+        only_no_web: bool = False,
+        category: Optional[str] = None,
+    ) -> Response:
+        with open_db() as db:
+            rows = db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category)
+        return _download(leads_to_bytes(rows, format), format, "prospectos")
+
+    # ------------------------------------------------------------------ logs
+
+    @app.get("/api/logs", response_model=list[LogFileOut], tags=["logs"])
+    def list_logs() -> list[LogFileOut]:
+        if not log_dir.exists():
+            return []
+        return [
+            LogFileOut(
+                name=p.relative_to(log_dir).as_posix(), size=p.stat().st_size,
+                modified=datetime.fromtimestamp(p.stat().st_mtime).astimezone().isoformat(timespec="seconds"),
+            )
+            for p in _log_files(log_dir)
+        ]
+
+    @app.get("/api/logs/tail", response_model=LogTailOut, tags=["logs"])
+    def tail_log(
+        name: str = Query(..., description="Nombre tal como lo devuelve /api/logs"),
+        lines: int = Query(300, ge=1, le=5000),
+        only_problems: bool = False,
+    ) -> LogTailOut:
+        path = (log_dir / name).resolve()
+        if log_dir.resolve() not in path.parents or not path.is_file():  # nada de salir de la carpeta de logs
+            raise HTTPException(404, "Archivo de log no encontrado")
+        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        selected = content
+        if only_problems:
+            selected, in_trace = [], False
+            for line in content:
+                if PROBLEM_RE.search(line):
+                    selected.append(line)
+                    in_trace = True
+                elif in_trace and not LOG_LINE_START_RE.match(line):  # el traceback que sigue a un ERROR
+                    selected.append(line)
+                else:
+                    in_trace = False
+        return LogTailOut(name=name, total=len(content), lines=selected[-lines:])
+
+    # ------------------------------------------------------------------ front
+
+    if (frontend_dir / "index.html").exists():
+        app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")
+    else:
+        @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+        def home() -> str:
+            return ("<body style='font-family:sans-serif;padding:2rem'><h2>Local Prospect Radar · API</h2>"
+                    "<p>La API está funcionando. Documentación interactiva: <a href='/docs'>/docs</a></p></body>")
+
+    return app

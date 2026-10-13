@@ -23,6 +23,7 @@ from gmaps_scraper.pipeline.classifier import classify_website
 from gmaps_scraper.pipeline.deduplicator import Deduplicator, make_lead_id
 from gmaps_scraper.pipeline.scoring import calculate_score
 from gmaps_scraper.storage.database import LeadDatabase, export_leads
+from gmaps_scraper.zone import describe_zone, normalize_categories, run_params
 
 app = typer.Typer(add_completion=False, help="Motor de generación de leads desde Google Maps.")
 log = logging.getLogger("gmaps_scraper")
@@ -35,15 +36,7 @@ def _parse_bbox(value: str) -> tuple[float, float, float, float]:
     return parts[0], parts[1], parts[2], parts[3]
 
 
-def _normalize_categories(values: Optional[list[str]]) -> list[str]:
-    """Acepta rubros repetidos o separados por coma; sin rubros devuelve la lista por defecto."""
-    seen: dict[str, None] = {}
-    for value in values or []:
-        for part in value.split(","):
-            part = part.strip()
-            if part and part.lower() not in (k.lower() for k in seen):
-                seen[part] = None
-    return list(seen) or list(DEFAULT_CATEGORIES)
+_normalize_categories = normalize_categories  # alias histórico (lo usan los tests)
 
 
 def build_lead(raw, query_category: str) -> LeadRecord:
@@ -92,6 +85,10 @@ def scrape(
     headless: bool = typer.Option(True, "--headless/--show-browser", help="Ocultar o mostrar el navegador."),
     db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="Ruta de la base SQLite."),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
+    run_id_arg: Optional[int] = typer.Option(
+        None, "--run-id", hidden=True,
+        help="Usa una búsqueda ya creada en la base (la API la crea antes de lanzar el proceso).",
+    ),
     stop_file: Optional[Path] = typer.Option(
         None, "--stop-file", hidden=True,
         help="Si este archivo aparece, la búsqueda termina la ficha en curso y cierra conservando lo encontrado.",
@@ -129,20 +126,20 @@ def scrape(
     run_id: Optional[int] = None
     run_status = "error"
 
-    if bbox:
-        zone_label = f"Bounding box {bbox}"
-    elif lat is not None:
-        zone_label = f"{radius_km:g} km alrededor de {lat:.6f}, {lon:.6f}" if radius_km > 0 else f"{lat:.6f}, {lon:.6f}"
-    else:
-        zone_label = location + (f" (+{radius_km:g} km)" if radius_km > 0 else "")
+    zone_label = describe_zone(location, lat, lon, radius_km, bbox)
 
     try:
         with LeadDatabase(db_path) as db, launch_browser(headless=headless) as page:
-            run_id = db.create_run(
-                category_list, zone_label,
-                {"limit": limit, "radius_km": radius_km, "step_km": step_km, "zoom": zoom, "location": location,
-                 "lat": lat, "lon": lon, "bbox": bbox},
-            )
+            if run_id_arg is not None:
+                if db.get_run(run_id_arg) is None:
+                    raise typer.BadParameter(f"No existe la búsqueda #{run_id_arg}", param_hint="--run-id")
+                run_id = run_id_arg
+            else:
+                run_id = db.create_run(
+                    category_list, zone_label,
+                    run_params(limit=limit, radius_km=radius_km, step_km=step_km, zoom=zoom,
+                               location=location, lat=lat, lon=lon, bbox=bbox),
+                )
             # La deduplicación es solo dentro de esta búsqueda: lo que ya está en Mis prospectos
             # igual se muestra (marcado como guardado).
             dedup = Deduplicator()

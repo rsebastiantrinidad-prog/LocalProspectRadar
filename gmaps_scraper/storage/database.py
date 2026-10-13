@@ -221,6 +221,19 @@ class LeadDatabase:
                 row,
             )
 
+    def get_run(self, run_id: int) -> Optional[dict]:
+        row = self.conn.execute(
+            """SELECT r.*, (SELECT COUNT(*) FROM run_results rr WHERE rr.run_id = r.id) AS results_count
+               FROM search_runs r WHERE r.id = ?""",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["categories"] = json.loads(d["categories"])
+        d["params"] = json.loads(d["params"] or "{}")
+        return d
+
     def list_runs(self, limit: int = 100) -> list[dict]:
         rows = self.conn.execute(
             """SELECT r.*, COUNT(rr.id) AS results_count
@@ -243,6 +256,21 @@ class LeadDatabase:
                FROM run_results rr LEFT JOIN leads l ON l.id = rr.id
                WHERE rr.run_id = ? ORDER BY rr.lead_score DESC, rr.reviews_count DESC""",
             (run_id,),
+        ))
+        for r in rows:
+            r["saved"] = bool(r["saved"])
+        return rows
+
+    def new_run_results(self, run_id: int, after_rowid: int = 0) -> list[dict]:
+        """Resultados agregados a una búsqueda después de `after_rowid` (para el progreso en vivo).
+
+        Cada fila trae `_rowid`: el mayor valor es el cursor para la próxima consulta.
+        """
+        rows = _clean_rows(self.conn.execute(
+            """SELECT rr.rowid AS _rowid, rr.*, (l.id IS NOT NULL) AS saved
+               FROM run_results rr LEFT JOIN leads l ON l.id = rr.id
+               WHERE rr.run_id = ? AND rr.rowid > ? ORDER BY rr.rowid""",
+            (run_id, after_rowid),
         ))
         for r in rows:
             r["saved"] = bool(r["saved"])

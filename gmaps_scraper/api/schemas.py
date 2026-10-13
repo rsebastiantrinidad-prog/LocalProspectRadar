@@ -1,0 +1,164 @@
+"""Contratos de entrada y salida de la API."""
+from __future__ import annotations
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field, model_validator
+
+from gmaps_scraper.config import DEFAULT_ZOOM, GRID_STEP_KM
+from gmaps_scraper.core.grid import GeoPoint, parse_coordinate
+from gmaps_scraper.zone import describe_zone, normalize_categories, run_params
+
+
+class ZoneIn(BaseModel):
+    """Zona de búsqueda: un texto ("Palermo, Buenos Aires"), una coordenada + radio, o un rectángulo."""
+
+    mode: Literal["text", "coord", "bbox"]
+    location: Optional[str] = None
+    coord: Optional[str] = Field(
+        None, description="Coordenada pegada desde Google Maps: '-31.42, -64.18', un link de Maps o grados/min/seg."
+    )
+    radius_km: float = Field(0, ge=0, le=50, description="0 = una sola búsqueda, sin barrido en grilla.")
+    bbox: Optional[tuple[float, float, float, float]] = Field(
+        None, description="min_lat, max_lat, min_lon, max_lon"
+    )
+
+    @model_validator(mode="after")
+    def _check_mode(self) -> "ZoneIn":
+        if self.mode == "text":
+            if not (self.location or "").strip():
+                raise ValueError("Indicá la zona (por ejemplo, 'Palermo, Buenos Aires').")
+            self.location = self.location.strip()
+        elif self.mode == "coord":
+            if not (self.coord or "").strip():
+                raise ValueError("Indicá la coordenada central.")
+            parse_coordinate(self.coord)  # ValueError con mensaje claro si no se reconoce
+        else:
+            if self.bbox is None:
+                raise ValueError("Indicá el rectángulo (min_lat, max_lat, min_lon, max_lon).")
+            lat0, lat1, lon0, lon1 = self.bbox
+            if lat0 >= lat1 or lon0 >= lon1:
+                raise ValueError("En el rectángulo, los mínimos deben ser menores que los máximos.")
+            if not (-90 <= lat0 and lat1 <= 90 and -180 <= lon0 and lon1 <= 180):
+                raise ValueError("Coordenadas del rectángulo fuera de rango.")
+        return self
+
+    @property
+    def center(self) -> Optional[GeoPoint]:
+        return parse_coordinate(self.coord) if self.mode == "coord" and self.coord else None
+
+
+class SearchIn(BaseModel):
+    categories: list[str] = Field(
+        default_factory=list, description="Vacío = se recorre la lista de rubros comunes (DEFAULT_CATEGORIES)."
+    )
+    zone: ZoneIn
+    limit: int = Field(50, ge=0, le=5000, description="Máximo de resultados de la búsqueda. 0 = sin límite.")
+    step_km: float = Field(GRID_STEP_KM, ge=0.3, le=5, description="Separación entre puntos de la grilla.")
+    zoom: int = Field(DEFAULT_ZOOM, ge=12, le=18)
+    show_browser: bool = False
+    verbose: bool = False
+
+    def resolved_categories(self) -> list[str]:
+        return normalize_categories(self.categories)
+
+    def _bbox_text(self) -> Optional[str]:
+        return ",".join(str(v) for v in self.zone.bbox) if self.zone.bbox else None
+
+    def zone_label(self) -> str:
+        c = self.zone.center
+        return describe_zone(
+            self.zone.location, c.lat if c else None, c.lon if c else None, self.zone.radius_km, self._bbox_text()
+        )
+
+    def params(self) -> dict:
+        c = self.zone.center
+        return run_params(
+            limit=self.limit, radius_km=self.zone.radius_km, step_km=self.step_km, zoom=self.zoom,
+            location=self.zone.location, lat=c.lat if c else None, lon=c.lon if c else None,
+            bbox=self._bbox_text(),
+        )
+
+    def to_cli_args(self) -> list[str]:
+        """Argumentos de `gmaps_scraper.main scrape` equivalentes a esta búsqueda."""
+        args: list[str] = []
+        for cat in self.resolved_categories():
+            args += ["--category", cat]
+        args += ["--limit", str(self.limit), "--step-km", str(self.step_km), "--zoom", str(self.zoom),
+                 "--radius-km", str(self.zone.radius_km)]
+        c = self.zone.center
+        if self.zone.mode == "text":
+            args += ["--location", self.zone.location or ""]
+        elif c is not None:
+            args += ["--lat", repr(c.lat), "--lon", repr(c.lon)]
+        else:
+            args += ["--bbox", self._bbox_text() or ""]
+        if self.show_browser:
+            args.append("--show-browser")
+        if self.verbose:
+            args.append("--verbose")
+        return args
+
+
+class SearchOut(BaseModel):
+    id: int
+    status: Literal["running", "done", "stopped", "error"]
+    started_at: str
+    finished_at: Optional[str] = None
+    categories: list[str]
+    zone: str
+    params: dict
+    results_count: int = 0
+
+
+class LeadOut(BaseModel):
+    id: str
+    name: str
+    query_category: str
+    detected_category: Optional[str] = None
+    address: Optional[str] = None
+    phone: Optional[str] = None
+    raw_website: Optional[str] = None
+    website_type: str
+    rating: Optional[float] = None
+    reviews_count: int = 0
+    price_level: Optional[str] = None
+    is_claimed: bool = False
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    maps_url: Optional[str] = None
+    lead_score: int = 0
+    scraped_at: str
+    distance_km: Optional[float] = None
+    saved: Optional[bool] = Field(None, description="Solo en resultados: ya está en Mis prospectos.")
+
+
+class IdsIn(BaseModel):
+    ids: list[str] = Field(min_length=1)
+
+
+class SavedOut(BaseModel):
+    saved: int
+
+
+class RemovedOut(BaseModel):
+    removed: int
+
+
+class StatsOut(BaseModel):
+    total: int
+    avg_score: float
+    by_type: dict[str, int]
+    by_category: dict[str, int]
+
+
+class LogFileOut(BaseModel):
+    name: str
+    size: int
+    modified: str
+
+
+class LogTailOut(BaseModel):
+    name: str
+    total: int
+    lines: list[str]

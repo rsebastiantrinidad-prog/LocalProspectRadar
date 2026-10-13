@@ -5,5 +5,7 @@ pandas>=2.1
 openpyxl>=3.1
 tldextract>=5.1
 streamlit>=1.40
+fastapi>=0.115
+uvicorn>=0.30
 # Opcional: evasión básica de fingerprinting (se detecta automáticamente si está instalado)
 # playwright-stealth>=2.0
