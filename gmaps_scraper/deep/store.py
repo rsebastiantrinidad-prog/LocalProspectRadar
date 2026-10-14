@@ -205,7 +205,7 @@ class DeepStore:
         """Una fila por reseña analizada (con o sin problemas), con los datos del negocio."""
         with self._conn() as conn:
             rows = [dict(r) for r in conn.execute(
-                """SELECT r.review_id, r.lead_id, r.stars, r.published_at, b.name AS business, b.sector
+                """SELECT r.review_id, r.lead_id, r.stars, r.published_at, r.owner_replied, b.name AS business, b.sector
                    FROM analyses a JOIN reviews r ON r.review_id = a.review_id
                    JOIN businesses b ON b.lead_id = r.lead_id WHERE a.version = ?""", (version,))]
         if lead_ids is not None:

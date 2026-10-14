@@ -250,6 +250,43 @@ export interface DeepRun {
   cost_usd: number;
 }
 
+// Panel del sector: todo lo capturado en los análisis, para cruzar y filtrar en el navegador.
+export interface DashBusiness {
+  id: string;
+  name: string;
+  sector: string;
+  reviews_total: number;
+  negative_ratio: number | null;
+  positive_ratio: number | null;
+  analyzed: number;
+  website_type: WebsiteType | null;
+  website: string | null;
+  rating: number | null;
+  phone: string | null;
+  address: string | null;
+  category: string | null;
+  lat: number | null;
+  lon: number | null;
+  maps_url: string | null;
+}
+
+// [id de reseña, negocio, estrellas, mes AAAA-MM, respondió el dueño, [[tema, problema, gravedad]]]
+export type DashReview = [string, string, number, string | null, boolean, [string, string, number][]];
+
+export interface DashboardData {
+  themes: { key: string; title: string }[];
+  sectors: string[];
+  businesses: DashBusiness[];
+  reviews: DashReview[];
+}
+
+export interface EvidenceQuote extends Quote {
+  sector: string;
+  theme: string;
+  problem: string;
+  lead_id: string;
+}
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -312,6 +349,9 @@ export const api = {
     `/api/searches/${id}/export?${new URLSearchParams(ids.length ? { format, ids: ids.join(",") } : { format })}`,
   deepRuns: () => request<DeepRun[]>("/api/sector/deep"),
   deepRun: (id: number) => request<DeepRun>(`/api/sector/deep/${id}`),
+  dashboard: () => request<DashboardData>("/api/sector/dashboard"),
+  evidence: (body: { lead_ids: string[]; theme?: string | null; problem?: string | null; since?: string | null; max_stars?: number }) =>
+    request<{ quotes: EvidenceQuote[] }>("/api/sector/evidence", post(body)),
   estimate: (body: SectorIn) => request<SectorEstimate>("/api/sector/deep/estimate", post(body)),
   start: (body: SectorIn & { max_cost_usd: number }) => request<DeepRun>("/api/sector/deep", post(body)),
   stop: (id: number) => request<{ id: number; stopping: boolean }>(`/api/sector/deep/${id}/stop`, post({})),

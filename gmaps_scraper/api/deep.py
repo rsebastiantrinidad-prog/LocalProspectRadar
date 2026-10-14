@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Query
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from gmaps_scraper.core.grid import parse_coordinate
 from gmaps_scraper.deep.aggregate import problem_detail
+from gmaps_scraper.deep.dashboard import dashboard_data, evidence
 from gmaps_scraper.deep.merge import apply_groups
 from gmaps_scraper.deep.pipeline import DeepAnalysis, DeepParams, SectorRequest, estimate_sector, sector_key
 from gmaps_scraper.deep.store import DeepStore
@@ -50,6 +52,14 @@ class DeepIn(BaseModel):
         c = parse_coordinate(self.coord)
         return SectorRequest(self.category, c.lat, c.lon, self.radius_km, self.discover_limit,
                              DeepParams(self.max_businesses, self.reviews_per_business, self.max_stars, self.min_negatives))
+
+
+class EvidenceIn(BaseModel):
+    lead_ids: list[str] = Field(..., min_length=1, max_length=5000, description="Negocios del cruce actual del panel.")
+    theme: Optional[str] = None
+    problem: Optional[str] = None
+    since: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}$", description="Desde este mes (AAAA-MM).")
+    max_stars: int = Field(3, ge=1, le=3)
 
 
 class DeepStartIn(DeepIn):
@@ -130,8 +140,9 @@ class DeepRunner:
             self._thread.join(wait_s)
 
 
-def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callable[[], bool]) -> None:
+def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callable[[], bool], lead_sources: list[Path]) -> None:
     store, engine = runner.store, runner.engine
+    sources = [engine.sector_db, *lead_sources]  # de dónde sale lo que sabemos de cada negocio (web, rating, teléfono)
 
     def integrations() -> dict:
         return {"apify": is_configured("APIFY_TOKEN"), "groq": is_configured("GROQ_API_KEY")}
@@ -143,6 +154,17 @@ def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callabl
         if run["status"] == "running" and runner.active_id != run_id:
             run["status"] = "stopped"  # quedó "en curso" de un apagado anterior
         return run
+
+    @app.get("/api/sector/dashboard", tags=["sector"])
+    def sector_dashboard() -> dict:
+        """Todo lo capturado en los análisis del sector, junto, para el panel: negocios (con su presencia web
+        y reputación) y cada reseña negativa analizada con sus problemas. El front filtra y cruza."""
+        return dashboard_data(store, sources)
+
+    @app.post("/api/sector/evidence", tags=["sector"])
+    def sector_evidence(body: EvidenceIn) -> dict:
+        """Citas textuales que respaldan un cruce del panel."""
+        return {"quotes": evidence(store, body.lead_ids, body.theme, body.problem, body.since, body.max_stars)}
 
     @app.post("/api/sector/deep/estimate", tags=["sector"])
     def deep_estimate(body: DeepIn) -> dict:

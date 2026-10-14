@@ -136,6 +136,15 @@ describe("buscar negocios", () => {
     expect(screen.queryByText("Clínica Luna", { selector: ".lead-name" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Todos · 2" }));
 
+    // orden por columna: por defecto puntaje de mayor a menor; clic en "Negocio" ordena por nombre
+    const names = () => [...document.querySelectorAll("tbody .lead-name")].map((n) => n.firstChild?.textContent);
+    expect(screen.getByRole("columnheader", { name: /Puntaje/ })).toHaveAttribute("aria-sort", "descending");
+    expect(names()).toEqual(["Veterinaria Sol", "Clínica Luna"]);
+    await user.click(screen.getByRole("button", { name: /^Negocio/ }));
+    expect(names()).toEqual(["Clínica Luna", "Veterinaria Sol"]);
+    await user.click(screen.getByRole("button", { name: /^Negocio/ }));
+    expect(names()).toEqual(["Veterinaria Sol", "Clínica Luna"]);
+
     // 5. elegir desde el mapa y guardar en Mis prospectos
     await user.click(screen.getByRole("button", { name: "pin Veterinaria Sol" }));
     expect(screen.getByText("Veterinaria Sol", { selector: ".lead-name" }).closest("tr")).toHaveClass("selected");
@@ -173,6 +182,13 @@ describe("búsquedas realizadas", () => {
     });
     render(<App />);
     expect(await screen.findByText("2 búsquedas")).toBeInTheDocument();
+    // ordenar por cantidad de negocios (de mayor a menor) y volver
+    const firstId = () => within(screen.getAllByRole("row")[1]).getAllByRole("cell")[0].textContent;
+    expect(firstId()).toBe("12");
+    await user.click(screen.getByRole("button", { name: /^Negocios/ }));
+    expect(firstId()).toBe("5");
+    await user.click(screen.getByRole("button", { name: /^Negocios/ }));
+    expect(firstId()).toBe("12");
     expect(screen.getByText(/10 negocios encontrados en total, 5 sin web propia/)).toBeInTheDocument();
 
     await user.type(screen.getByLabelText("Filtrar búsquedas"), "-31.4000");

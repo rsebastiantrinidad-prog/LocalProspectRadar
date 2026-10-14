@@ -1,19 +1,21 @@
 import { useMemo, useState } from "react";
 
 import { api, type Lead, type WebsiteType } from "../api";
+import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Card } from "../components/ui";
 import { num, pct, plural } from "../format";
 import { WEB, WEB_ORDER } from "./web";
 
-type Sort = "score" | "complaints" | "reviews" | "distance" | "name";
-
-const SORTS: Record<Sort, { label: string; compare: (a: Lead, b: Lead) => number }> = {
-  score: { label: "Puntaje de prospecto", compare: (a, b) => b.lead_score - a.lead_score || b.reviews_count - a.reviews_count },
-  complaints: { label: "% de quejas", compare: (a, b) => (b.reputation?.negative_ratio ?? -1) - (a.reputation?.negative_ratio ?? -1) },
-  reviews: { label: "Cantidad de reseñas", compare: (a, b) => b.reviews_count - a.reviews_count },
-  distance: { label: "Distancia al centro", compare: (a, b) => (a.distance_km ?? 1e9) - (b.distance_km ?? 1e9) },
-  name: { label: "Nombre", compare: (a, b) => a.name.localeCompare(b.name, "es") },
-};
+const COLUMNS: Column<Lead>[] = [
+  { key: "name", label: "Negocio", value: (l) => l.name },
+  { key: "web", label: "Web", value: (l) => WEB_ORDER.indexOf(l.website_type), title: "Sin web primero, dominio propio al final" },
+  { key: "phone", label: "Teléfono", value: (l) => l.phone },
+  { key: "rating", label: "Rating", value: (l) => l.rating, align: "right", firstDir: "desc" },
+  { key: "complaints", label: "% quejas", value: (l) => (l.reputation?.total ? l.reputation.negative_ratio : null), align: "right", firstDir: "desc", title: "Reseñas de 1 y 2★ sobre el total" },
+  { key: "recommend", label: "Recomiendan", value: (l) => (l.reputation?.total ? l.reputation.positive_ratio : null), align: "right", firstDir: "desc", title: "Reseñas de 4 y 5★ sobre el total" },
+  { key: "score", label: "Puntaje", value: (l) => l.lead_score, align: "right", firstDir: "desc", title: "Puntaje de prospecto (0 a 100): más alto = mejor oportunidad" },
+  { key: "distance", label: "Distancia", value: (l) => l.distance_km, align: "right" },
+];
 
 function shortUrl(url: string): string {
   return url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "");
@@ -31,7 +33,6 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
   const [web, setWeb] = useState<WebsiteType | "all">("all");
   const [text, setText] = useState("");
   const [onlyComplaints, setOnlyComplaints] = useState(false);
-  const [sort, setSort] = useState<Sort>("score");
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -43,14 +44,14 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
   }, [leads]);
   const hasReputation = leads.some((l) => l.reputation?.total);
 
-  const shown = useMemo(() => {
+  const filtered = useMemo(() => {
     const q = text.trim().toLowerCase();
     return leads
       .filter((l) => web === "all" || l.website_type === web)
       .filter((l) => !q || `${l.name} ${l.query_category} ${l.address ?? ""}`.toLowerCase().includes(q))
-      .filter((l) => !onlyComplaints || (l.reputation?.negative_ratio ?? 0) >= 0.15)
-      .sort(SORTS[sort].compare);
-  }, [leads, web, text, onlyComplaints, sort]);
+      .filter((l) => !onlyComplaints || (l.reputation?.negative_ratio ?? 0) >= 0.15);
+  }, [leads, web, text, onlyComplaints]);
+  const { sorted: shown, sort, toggle: sortBy } = useSort(filtered, COLUMNS, { key: "score", dir: "desc" });
 
   const selected = [...checked].filter((id) => leads.some((l) => l.id === id));
   const allShownChecked = shown.length > 0 && shown.every((l) => checked.has(l.id));
@@ -114,14 +115,8 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
           </label>
         )}
         <span className="spacer" />
-        <input className="input" style={{ width: 200 }} placeholder="Buscar por nombre…" value={text}
+        <input className="input" style={{ width: 220 }} placeholder="Buscar por nombre…" value={text}
           onChange={(e) => setText(e.target.value)} aria-label="Buscar por nombre" />
-        <span className="row nowrap">
-          <label className="small muted" htmlFor="sort-leads">Ordenar por</label>
-          <select id="sort-leads" className="select" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-            {(Object.keys(SORTS) as Sort[]).map((k) => <option key={k} value={k}>{SORTS[k].label}</option>)}
-          </select>
-        </span>
       </div>
 
       {message && (
@@ -145,20 +140,9 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
       ) : (
         <div className="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th><input type="checkbox" checked={allShownChecked} onChange={toggleShown} aria-label="Marcar todos los visibles" /></th>
-                <th>Negocio</th>
-                <th>Web</th>
-                <th>Teléfono</th>
-                <th className="right">Rating</th>
-                <th className="right" title="Reseñas de 1 y 2★ sobre el total">% quejas</th>
-                <th className="right" title="Reseñas de 4 y 5★ sobre el total">Recomiendan</th>
-                <th className="right" title="Puntaje de prospecto (0 a 100): más alto = mejor oportunidad">Puntaje</th>
-                <th className="right">Distancia</th>
-                <th />
-              </tr>
-            </thead>
+            <SortableHead columns={COLUMNS} sort={sort} onSort={sortBy}
+              before={<th><input type="checkbox" checked={allShownChecked} onChange={toggleShown} aria-label="Marcar todos los visibles" /></th>}
+              after={<th />} />
             <tbody>
               {shown.map((l) => {
                 const rep = l.reputation;

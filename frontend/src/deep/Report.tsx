@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { api, type DeepReport, type DeepRun, type Quote, type ReportProblem, type Scope } from "../api";
+import { api, type DeepReport, type DeepRun, type Quote, type ReportBusiness, type ReportProblem, type Scope } from "../api";
+import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Bar, Card, Spinner, Stat } from "../components/ui";
 import { capitalize, date, dateTime, monthYear, num, pct, plural, usd } from "../format";
 import { Gravity, gravityLabel, SCOPE_ORDER, SCOPES, ScopeChip, Stars } from "./labels";
@@ -129,6 +130,14 @@ function exportJson(run: DeepRun, report: DeepReport) {
   URL.revokeObjectURL(url);
 }
 
+const BUSINESS_COLUMNS: Column<ReportBusiness>[] = [
+  { key: "name", label: "Negocio", value: (b) => b.name },
+  { key: "reviews", label: "Reseñas leídas", value: (b) => b.reviews, align: "right", firstDir: "desc" },
+  { key: "with", label: "Con problemas", value: (b) => b.share_with_problems, align: "right", firstDir: "desc" },
+  { key: "complaints", label: "% de quejas", value: (b) => b.negative_ratio, align: "right", firstDir: "desc", title: "Reseñas de 1 y 2★ sobre el total, según el histograma de Google" },
+  { key: "problems", label: "Problemas principales", value: (b) => b.top_problems.join(" · ") },
+];
+
 export function Report({ run, report }: { run: DeepRun; report: DeepReport }) {
   const [theme, setTheme] = useState<string | null>(null);
   const [scope, setScope] = useState<Scope | "all">("all");
@@ -136,6 +145,7 @@ export function Report({ run, report }: { run: DeepRun; report: DeepReport }) {
   const [open, setOpen] = useState<ReportProblem | null>(null);
   const close = useCallback(() => setOpen(null), []);
   const c = report.coverage;
+  const { sorted: businesses, sort: bizSort, toggle: sortBusinesses } = useSort(report.businesses, BUSINESS_COLUMNS, { key: "reviews", dir: "desc" });
 
   const inTheme = useMemo(() => report.problems.filter((p) => !theme || p.theme === theme), [report, theme]);
   const shown = useMemo(
@@ -212,17 +222,9 @@ export function Report({ run, report }: { run: DeepRun; report: DeepReport }) {
       <Card title="Negocios" subtitle="Cuánto aporta cada negocio al análisis y sus problemas principales.">
         <div className="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th>Negocio</th>
-                <th className="right">Reseñas leídas</th>
-                <th className="right">Con problemas</th>
-                <th className="right" title="Reseñas de 1 y 2★ sobre el total, según el histograma de Google">% de quejas</th>
-                <th>Problemas principales</th>
-              </tr>
-            </thead>
+            <SortableHead columns={BUSINESS_COLUMNS} sort={bizSort} onSort={sortBusinesses} />
             <tbody>
-              {report.businesses.map((b) => (
+              {businesses.map((b) => (
                 <tr key={b.lead_id}>
                   <td>{b.name}</td>
                   <td className="right num">{num(b.reviews)}</td>

@@ -1,10 +1,23 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { api, type Search } from "../api";
+import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Card, Spinner } from "../components/ui";
 import type { Go } from "../App";
 import { dateTime, num } from "../format";
 import { categoriesText, errorText, SearchStatusChip } from "./shared";
+
+const STATUS_ORDER = ["running", "done", "stopped", "error"];
+
+const COLUMNS: Column<Search>[] = [
+  { key: "id", label: "#", value: (s) => s.id, firstDir: "desc" },
+  { key: "date", label: "Fecha", value: (s) => s.started_at, firstDir: "desc" },
+  { key: "zone", label: "Zona", value: (s) => s.zone },
+  { key: "categories", label: "Rubros", value: (s) => s.categories.join(", ") },
+  { key: "results", label: "Negocios", value: (s) => s.results_count, align: "right", firstDir: "desc" },
+  { key: "noweb", label: "Sin web propia", value: (s) => s.no_web_count ?? 0, align: "right", firstDir: "desc", title: "Sin web, solo redes o agregador" },
+  { key: "status", label: "Estado", value: (s) => STATUS_ORDER.indexOf(s.status) },
+];
 
 export function SearchesPage({ go }: { go: Go }) {
   const [searches, setSearches] = useState<Search[] | null>(null);
@@ -15,10 +28,11 @@ export function SearchesPage({ go }: { go: Go }) {
     api.searches().then(setSearches).catch((e) => setError(errorText(e)));
   }, []);
 
-  const shown = useMemo(() => {
+  const filtered = useMemo(() => {
     const q = text.trim().toLowerCase();
     return (searches ?? []).filter((s) => !q || `${s.zone} ${s.categories.join(" ")} #${s.id}`.toLowerCase().includes(q));
   }, [searches, text]);
+  const { sorted: shown, sort, toggle } = useSort(filtered, COLUMNS, { key: "id", dir: "desc" });
   const totals = useMemo(() => ({
     businesses: (searches ?? []).reduce((n, s) => n + s.results_count, 0),
     noWeb: (searches ?? []).reduce((n, s) => n + (s.no_web_count ?? 0), 0),
@@ -51,17 +65,7 @@ export function SearchesPage({ go }: { go: Go }) {
         ) : (
           <div className="table-wrap">
             <table>
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Fecha</th>
-                  <th>Zona</th>
-                  <th>Rubros</th>
-                  <th className="right">Negocios</th>
-                  <th className="right" title="Sin web, solo redes o agregador">Sin web propia</th>
-                  <th>Estado</th>
-                </tr>
-              </thead>
+              <SortableHead columns={COLUMNS} sort={sort} onSort={toggle} />
               <tbody>
                 {shown.map((s) => (
                   <tr key={s.id} className="clickable" onClick={() => go("busquedas", s.id)}>

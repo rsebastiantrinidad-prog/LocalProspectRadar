@@ -10,16 +10,21 @@ import { SearchRunPage } from "./search/SearchRunPage";
 // Rutas por hash (#/busquedas/12, #/sector/3): una recarga mantiene abierto lo que estabas viendo y no
 // hace falta configurar nada en el servidor.
 export type Page = "buscar" | "busquedas" | "prospectos" | "sector";
-export type Go = (page: Page, id?: number | null) => void;
+export type Sub = "nuevo" | "analisis";
+export type Go = (page: Page, id?: number | Sub | null) => void;
 
 export interface Route {
   page: Page;
   runId: number | null;
+  sub?: Sub | null;
 }
 
 export function parseHash(hash: string): Route {
-  const match = hash.match(/^#\/(buscar|busquedas|prospectos|sector)(?:\/(\d+))?/);
-  return { page: (match?.[1] as Page) ?? "buscar", runId: match?.[2] ? Number(match[2]) : null };
+  const match = hash.match(/^#\/(buscar|busquedas|prospectos|sector)(?:\/(\d+|nuevo|analisis))?/);
+  const tail = match?.[2];
+  const route: Route = { page: (match?.[1] as Page) ?? "buscar", runId: tail && /^\d+$/.test(tail) ? Number(tail) : null };
+  if (tail && !/^\d+$/.test(tail)) route.sub = tail as Sub;
+  return route;
 }
 
 export const go: Go = (page, id) => {
@@ -90,7 +95,7 @@ function Sidebar({ page }: { page: Page }) {
 export function App() {
   const route = useRoute();
   let content: ReactNode;
-  if (route.page === "sector") content = <DeepPage runId={route.runId} navigate={(id) => go("sector", id)} />;
+  if (route.page === "sector") content = <DeepPage runId={route.runId} sub={route.sub ?? null} go={go} />;
   else if (route.page === "prospectos") content = <ProspectsPage go={go} />;
   else if (route.page === "busquedas") content = route.runId != null ? <SearchRunPage runId={route.runId} go={go} /> : <SearchesPage go={go} />;
   else content = <SearchPage go={go} />;

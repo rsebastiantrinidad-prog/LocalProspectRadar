@@ -81,3 +81,29 @@ def test_maps_scraper_runs_one_at_a_time(make_client, configured):
     assert client.post(f"/api/sector/deep/{deep['id']}/stop").status_code == 202
     stopped = finished(client, deep["id"])
     assert stopped["status"] == "stopped" and stopped["report"]["run"]["stopped"] is True
+
+
+def test_dashboard_joins_everything_captured_for_crossing(make_client, configured):
+    client = make_client(n=3, deep_engine_factory=fake_engine)
+    assert client.get("/api/sector/dashboard").json()["businesses"] == [], "sin análisis, el panel está vacío"
+    r = client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1})
+    finished(client, r.json()["id"])
+
+    data = client.get("/api/sector/dashboard").json()
+    assert data["sectors"] == ["peluquerías"] and {t["key"] for t in data["themes"]} >= {"espera", "trato", "precios"}
+    biz = {b["id"]: b for b in data["businesses"]}
+    assert len(biz) == 3 and all(b["analyzed"] > 0 for b in biz.values())
+    # lo que vio el buscador de Maps (base del sector) viene con cada negocio
+    assert {b["website_type"] for b in biz.values()} == {"none", "custom_domain"}
+    assert all(b["phone"] and b["negative_ratio"] is not None for b in biz.values())
+    row = next(r for r in data["reviews"] if r[5])
+    review_id, lead_id, stars, month, replied, problems = row
+    assert lead_id in biz and 1 <= stars <= 3 and len(month) == 7 and replied is False
+    assert ["espera", "espera larga con turno", 2] in [p for r in data["reviews"] for p in r[5]], "con la etiqueta unificada"
+
+    ids = list(biz)
+    quotes = client.post("/api/sector/evidence", json={"lead_ids": ids, "theme": "espera", "problem": "espera larga con turno"}).json()["quotes"]
+    assert quotes and all(q["theme"] == "espera" and q["text"].startswith("Esperé") for q in quotes)
+    assert quotes == sorted(quotes, key=lambda q: q["date"], reverse=True), "más nuevas primero"
+    assert client.post("/api/sector/evidence", json={"lead_ids": ids, "since": "2099-01"}).json()["quotes"] == []
+    assert client.post("/api/sector/evidence", json={"lead_ids": ids, "since": "enero"}).status_code == 422

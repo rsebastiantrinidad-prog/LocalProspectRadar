@@ -380,7 +380,7 @@ def create_app(
             "analysis": analyze_sector(data, high_complaint=high_complaint, min_reviews=min_reviews),
         }
 
-    register_deep_routes(app, deep_runner, scraper_busy=lambda: runner.active is not None)
+    register_deep_routes(app, deep_runner, scraper_busy=lambda: runner.active is not None, lead_sources=[db_path])
 
     # ------------------------------------------------------------------ prospectos
 

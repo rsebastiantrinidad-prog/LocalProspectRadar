@@ -4,6 +4,8 @@ import { api, type DeepRun } from "../api";
 import { Alert, Spinner } from "../components/ui";
 import { capitalize, dateTime, plural, usd } from "../format";
 import { StatusChip } from "./labels";
+import type { Go, Sub } from "../App";
+import { SectorDashboard } from "../sector/SectorDashboard";
 import { NewAnalysis } from "./NewAnalysis";
 import { RunView } from "./RunView";
 
@@ -38,7 +40,7 @@ function History({ runs, activeId, onOpen, wide = false }: {
   );
 }
 
-export function DeepPage({ runId, navigate }: { runId: number | null; navigate: (runId: number | null) => void }) {
+export function DeepPage({ runId, sub, go }: { runId: number | null; sub: Sub | null; go: Go }) {
   const [runs, setRuns] = useState<DeepRun[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,30 +50,41 @@ export function DeepPage({ runId, navigate }: { runId: number | null; navigate: 
   useEffect(loadRuns, [loadRuns]);
 
   const running = runs?.find((r) => r.status === "running") ?? null;
+  const open = (id: number | null) => go("sector", id);
+  const tab = runId == null && sub == null ? "panel" : sub === "analisis" || runId != null ? "analisis" : null;
 
   return (
     <div className="page page-wide">
       <div className="page-header">
         <div>
           <h1>Análisis del sector</h1>
-          <p>Elegí un rubro y una zona: se relevan sus negocios en Maps, se leen las reseñas negativas completas de los más quejados y se detectan los dolores que se repiten, con su evidencia.</p>
+          <p>Elegí un rubro y una zona: se relevan sus negocios en Maps, se leen las reseñas negativas completas de los más quejados y se detectan los dolores que se repiten. El panel cruza todo lo capturado.</p>
         </div>
-        {runId != null && <button className="btn btn-secondary" onClick={() => navigate(null)}>Nuevo análisis</button>}
+        <button className="btn btn-primary" onClick={() => go("sector", "nuevo")}>Nuevo análisis</button>
+      </div>
+      <div className="tabs" role="tablist" aria-label="Vistas del sector">
+        <a role="tab" aria-selected={tab === "panel"} className={`tab${tab === "panel" ? " active" : ""}`} href="#/sector">Panel</a>
+        <a role="tab" aria-selected={tab === "analisis"} className={`tab${tab === "analisis" ? " active" : ""}`} href="#/sector/analisis">
+          Análisis realizados{runs ? ` · ${runs.length}` : ""}
+        </a>
+        {running && (
+          <a className="tab-note" href={`#/sector/${running.id}`}><span className="spinner" aria-hidden /> Análisis en curso: {running.params.sector}</a>
+        )}
       </div>
       {error && <div style={{ marginBottom: 16 }}><Alert kind="error">{error}</Alert></div>}
-      {runId == null ? (
-        // nuevo análisis: formulario y mapa a lo ancho; los anteriores, abajo
-        <div className="stack">
-          <NewAnalysis running={running} onOpen={navigate} onStarted={(run) => { loadRuns(); navigate(run.id); }} />
-          <History runs={runs} activeId={null} onOpen={navigate} wide />
-        </div>
-      ) : (
+      {runId != null ? (
         <div className="deep-layout">
           <div className="stack">
             <RunView key={runId} runId={runId} onFinished={loadRuns} />
           </div>
-          <History runs={runs} activeId={runId} onOpen={navigate} />
+          <History runs={runs} activeId={runId} onOpen={open} />
         </div>
+      ) : sub === "nuevo" ? (
+        <NewAnalysis running={running} onOpen={open} onStarted={(run) => { loadRuns(); open(run.id); }} />
+      ) : sub === "analisis" ? (
+        <History runs={runs} activeId={null} onOpen={open} wide />
+      ) : (
+        <SectorDashboard onNew={() => go("sector", "nuevo")} />
       )}
     </div>
   );

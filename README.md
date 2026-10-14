@@ -32,7 +32,7 @@ Interfaz nueva, solo PC y en modo oscuro (`frontend/`, React + Vite + TypeScript
 - **Buscar negocios** (pantalla principal): pegás una coordenada o hacés clic en el mapa, elegís el radio y ves el círculo y los puntos que se van a recorrer antes de buscar. Al lanzar la búsqueda te lleva a sus resultados.
 - **Búsquedas**: todas las búsquedas quedan guardadas con sus resultados. Cada una se abre con su mapa (color según la web: sin web, solo redes, agregador, dominio propio) y una tabla con teléfono, rating, % de quejas y de recomendación; en vivo mientras corre. Filtros, guardar en Mis prospectos, exportar a Excel/CSV, repetir o eliminar del historial.
 - **Mis prospectos**: tablero Kanban con seis columnas (Pendiente, Contactado, Propuesta enviada, Cerrado, Rechazado, Freezado). Se arrastran las tarjetas; cada prospecto tiene ficha con contacto, nota e historial de cambios. Exporta a Excel/CSV con estado y nota.
-- **Análisis del sector**: independiente de las búsquedas. Se elige rubro y zona; releva sus propios negocios en Maps y analiza las reseñas negativas de los más quejados (ver más abajo).
+- **Análisis del sector**: independiente de las búsquedas. Se elige rubro y zona; releva sus propios negocios en Maps y analiza las reseñas negativas de los más quejados (ver más abajo). El **Panel** cruza todo lo capturado en todos los análisis: filtros por rubro, período, estrellas, presencia web, gravedad y tema; indicadores; lecturas automáticas ("lo que dicen los datos"); mapa de calor tema × rubro; dolores más extendidos; de los dolores a las soluciones (con cuántos negocios sin web propia los sufren); evolución; dispersión de negocios (quejas vs. dolores resolubles) y la evidencia textual de cada cruce. Cada gráfico se puede ver como tabla.
 - Mapa: Leaflet + OpenStreetMap (sin claves).
 
 ```powershell
@@ -100,6 +100,7 @@ Para leer reseñas completas se usa un proveedor externo; Maps sin sesión solo 
 |---|---|
 | `POST /api/sector/deep/estimate` | Con rubro, coordenada, radio y cantidad de casos: costo máximo, reseñas máximas y minutos estimados. No gasta |
 | `POST /api/sector/deep` | Inicia con `max_cost_usd` confirmado: releva los negocios en Maps (base aparte `data/sector.db`), elige los más quejados y, si el gasto no alcanza, deja afuera los menos quejados. El buscador de Maps corre de a uno: si hay una búsqueda en curso devuelve 409 |
+| `GET /api/sector/dashboard`, `POST /api/sector/evidence` | Datos del panel (todos los análisis juntos) y las citas que respaldan un cruce |
 | `GET /api/sector/deep`, `GET /api/sector/deep/{id}` | Corridas, progreso por etapa e informe |
 | `POST /api/sector/deep/{id}/stop` | Detiene y arma un informe parcial con lo ya analizado |
 | `GET /api/sector/deep/{id}/problem?theme=&problem=` | Toda la evidencia de un problema (citas con negocio, estrellas y fecha) |

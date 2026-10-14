@@ -72,7 +72,7 @@ const base = {
 };
 
 beforeEach(() => {
-  window.location.hash = "#/sector";
+  window.location.hash = "#/sector/nuevo";
 });
 afterEach(() => {
   vi.unstubAllGlobals();
