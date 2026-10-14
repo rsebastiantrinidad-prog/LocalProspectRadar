@@ -9,18 +9,19 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from gmaps_scraper.core.grid import parse_coordinate
 from gmaps_scraper.deep.aggregate import problem_detail
-from gmaps_scraper.deep.dashboard import dashboard_data, evidence
+from gmaps_scraper.deep.dashboard import dashboard_data, evidence, latest_results
 from gmaps_scraper.deep.merge import apply_groups
 from gmaps_scraper.deep.pipeline import DeepAnalysis, DeepParams, SectorRequest, estimate_sector, sector_key
 from gmaps_scraper.deep.store import DeepStore
 from gmaps_scraper.deep.taxonomy import PROMPT_VERSION
+from gmaps_scraper.public.context import SOURCES as PUBLIC_SOURCES, PublicContext
 from gmaps_scraper.settings import is_configured
 from gmaps_scraper.storage.database import LeadDatabase
 
@@ -60,6 +61,21 @@ class EvidenceIn(BaseModel):
     problem: Optional[str] = None
     since: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}$", description="Desde este mes (AAAA-MM).")
     max_stars: int = Field(3, ge=1, le=3)
+
+
+class SectorProspectsIn(BaseModel):
+    lead_ids: list[str] = Field(..., min_length=1, max_length=500, description="Negocios del panel a guardar.")
+
+
+class ContextSectorIn(BaseModel):
+    sector: str = Field(..., min_length=1, max_length=80)
+    lat: Optional[float] = Field(None, ge=-90, le=90, description="Centro de los negocios del rubro.")
+    lon: Optional[float] = Field(None, ge=-180, le=180)
+
+
+class ContextIn(BaseModel):
+    sources: list[Literal["precios", "mercado"]] = Field(..., min_length=1)
+    sectors: list[ContextSectorIn] = Field(..., min_length=1, max_length=30)
 
 
 class DeepStartIn(DeepIn):
@@ -140,7 +156,8 @@ class DeepRunner:
             self._thread.join(wait_s)
 
 
-def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callable[[], bool], lead_sources: list[Path]) -> None:
+def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callable[[], bool], lead_sources: list[Path],
+                         open_leads: Callable[[], LeadDatabase], public: PublicContext) -> None:
     store, engine = runner.store, runner.engine
     sources = [engine.sector_db, *lead_sources]  # de dónde sale lo que sabemos de cada negocio (web, rating, teléfono)
 
@@ -159,7 +176,34 @@ def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callabl
     def sector_dashboard() -> dict:
         """Todo lo capturado en los análisis del sector, junto, para el panel: negocios (con su presencia web
         y reputación) y cada reseña negativa analizada con sus problemas. El front filtra y cruza."""
-        return dashboard_data(store, sources)
+        with open_leads() as db:
+            saved = db.saved_ids()
+        return dashboard_data(store, sources, saved)
+
+    @app.post("/api/sector/prospects", tags=["sector"])
+    def sector_prospects(body: SectorProspectsIn) -> dict:
+        """Lleva negocios del panel a Mis prospectos, con lo que vio el buscador de Maps (web, teléfono, rating).
+        Los nuevos arrancan "pendiente"; los que ya estaban no pierden su estado."""
+        ids = list(dict.fromkeys(body.lead_ids))
+        rows = latest_results(sources, ids)
+        sector_of = {b["lead_id"]: b["sector"] for b in store.businesses(ids)}
+        by_sector: dict[str, list[dict]] = {}
+        for lead_id, row in rows.items():
+            by_sector.setdefault(sector_of.get(lead_id) or row.get("query_category") or "", []).append(row)
+        with open_leads() as db:
+            before = db.saved_ids()
+            for sector, group in by_sector.items():
+                db.save_rows(group, f"Guardado desde el análisis del sector ({sector})" if sector else "Guardado desde el análisis del sector")
+        return {"saved": len(rows), "new": sum(1 for i in rows if i not in before),
+                "missing": [i for i in ids if i not in rows]}
+
+    @app.post("/api/sector/context", tags=["sector"])
+    def sector_context(body: ContextIn) -> dict:
+        """Datos públicos del rubro y su zona para cruzar con las reseñas: precios (IPC del INDEC) y mercado
+        (establecimientos del CEP XXI). La primera vez descarga los archivos (unos 10 MB); después usa la copia."""
+        wanted = set(body.sources)
+        return {"sources": {k: PUBLIC_SOURCES[k] for k in body.sources},
+                "sectors": [public.sector(s.sector, s.lat, s.lon, wanted) for s in body.sectors]}
 
     @app.post("/api/sector/evidence", tags=["sector"])
     def sector_evidence(body: EvidenceIn) -> dict:

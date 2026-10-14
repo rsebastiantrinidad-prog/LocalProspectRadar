@@ -12,7 +12,7 @@ const THEMES = [
 function business(id: string, sector: string, web: WebsiteType | null, negative: number): DashBusiness {
   return { id, name: `Negocio ${id}`, sector, reviews_total: 100, negative_ratio: negative, positive_ratio: 1 - negative - 0.05,
     analyzed: 0, website_type: web, website: null, rating: 4, phone: `351-${id}`, address: null, category: null, lat: null, lon: null,
-    maps_url: `https://maps.google.com/?q=${id}` };
+    maps_url: `https://maps.google.com/?q=${id}`, fetched_at: null, saved: false };
 }
 
 // veterinarias: casi todas las quejas son "no atienden el teléfono" (comunicación, resoluble)
@@ -38,5 +38,9 @@ export function dashboardFixture(): DashboardData {
   add("p1", "2025-11", [["precios", "cobro extra sin aviso", 2]], 3);
   add("p2", "2025-12", []); // reseña sin problema concreto
   for (const b of businesses) b.analyzed = reviews.filter((r) => r[1] === b.id).length;
+  // las veterinarias se relevaron el 20 de mayo: mayo de 2026 quedó a medias; las peluquerías, ya cerrado diciembre
+  for (const b of businesses) b.fetched_at = b.sector === "veterinarias" ? "2026-05-20" : "2026-01-05";
+  businesses[0].lat = -31.42; businesses[0].lon = -64.18; businesses[1].lat = -31.40; businesses[1].lon = -64.20;
+  businesses[3].lat = -31.41; businesses[3].lon = -64.19;
   return { themes: THEMES, sectors: ["peluquerias", "veterinarias"], businesses, reviews };
 }

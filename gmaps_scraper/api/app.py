@@ -50,6 +50,8 @@ from gmaps_scraper.deep.store import DeepStore
 from gmaps_scraper.logging_setup import setup_logging
 from gmaps_scraper.progress import WEB_LABELS
 from gmaps_scraper.settings import get_setting, is_configured
+from gmaps_scraper.public.cache import Fetcher, PublicCache, http_get
+from gmaps_scraper.public.context import PublicContext
 from gmaps_scraper.storage.database import LeadDatabase, leads_to_bytes
 from gmaps_scraper.zone import normalize_categories
 
@@ -110,6 +112,7 @@ def create_app(
     stop_grace_s: float = 30.0,
     poll_s: float = 0.4,
     deep_engine_factory: Callable[..., DeepAnalysis] = DeepAnalysis,
+    public_fetch: Fetcher = http_get,
 ) -> FastAPI:
     db_path, log_dir, frontend_dir = Path(db_path), Path(log_dir), Path(frontend_dir)
     runner = SearchRunner(db_path, Path(runs_dir), command_builder, stop_grace_s=stop_grace_s, poll_s=poll_s)
@@ -118,6 +121,8 @@ def create_app(
     deep_engine = deep_engine_factory(deep_store, sector_db=db_path.parent / "sector.db", runs_dir=Path(runs_dir),
                                       command_builder=command_builder)
     deep_runner = DeepRunner(deep_store, deep_engine)
+    # datos públicos para cruzar con el panel del sector: se descargan una vez y se guardan junto a leads.db
+    public = PublicContext(PublicCache(db_path.parent / "public", public_fetch))
 
     def open_db() -> LeadDatabase:
         return LeadDatabase(db_path)
@@ -380,7 +385,8 @@ def create_app(
             "analysis": analyze_sector(data, high_complaint=high_complaint, min_reviews=min_reviews),
         }
 
-    register_deep_routes(app, deep_runner, scraper_busy=lambda: runner.active is not None, lead_sources=[db_path])
+    register_deep_routes(app, deep_runner, scraper_busy=lambda: runner.active is not None, lead_sources=[db_path],
+                         open_leads=open_db, public=public)
 
     # ------------------------------------------------------------------ prospectos
 

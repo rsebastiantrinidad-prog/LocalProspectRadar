@@ -213,6 +213,11 @@ class DeepStore:
             rows = [r for r in rows if r["lead_id"] in wanted]
         return rows
 
+    def last_fetched(self) -> dict[str, str]:
+        """Cuándo se descargaron por última vez las reseñas de cada negocio: hasta esa fecha llegan sus datos."""
+        with self._conn() as conn:
+            return {r[0]: r[1] for r in conn.execute("SELECT lead_id, MAX(fetched_at) FROM reviews GROUP BY lead_id")}
+
     def problem_rows(self, version: str, lead_ids: Optional[Iterable[str]] = None) -> list[dict]:
         """Cada problema detectado, con su reseña, su negocio y su cita."""
         with self._conn() as conn:

@@ -416,11 +416,18 @@ class LeadDatabase:
             f"SELECT {', '.join(COLUMNS)} FROM run_results WHERE run_id = ? AND id IN ({', '.join('?' for _ in ids)})",
             [run_id, *ids],
         )
-        data = [dict(r) for r in rows]
+        return self.save_rows([dict(r) for r in rows], f"Guardado desde la búsqueda #{run_id}")
+
+    def save_rows(self, rows: list[dict], detail: str) -> int:
+        """Copia negocios (filas con las columnas de un resultado) a Mis prospectos. Los nuevos arrancan
+        "pendiente" con `detail` en su historial; los que ya estaban solo actualizan sus datos."""
+        data = [{c: r.get(c) for c in COLUMNS} for r in rows]
+        if not data:
+            return 0
         before = self.saved_ids()
         self._upsert_rows(data)
         now = _now()
-        new = [(r["id"], PROSPECT_STATUSES[0], f"Guardado desde la búsqueda #{run_id}", now) for r in data if r["id"] not in before]
+        new = [(r["id"], PROSPECT_STATUSES[0], detail, now) for r in data if r["id"] not in before]
         with self.conn:
             self.conn.executemany("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)", new)
         return len(data)

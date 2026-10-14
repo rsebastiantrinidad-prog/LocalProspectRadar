@@ -100,10 +100,23 @@ Para leer reseñas completas se usa un proveedor externo; Maps sin sesión solo 
 |---|---|
 | `POST /api/sector/deep/estimate` | Con rubro, coordenada, radio y cantidad de casos: costo máximo, reseñas máximas y minutos estimados. No gasta |
 | `POST /api/sector/deep` | Inicia con `max_cost_usd` confirmado: releva los negocios en Maps (base aparte `data/sector.db`), elige los más quejados y, si el gasto no alcanza, deja afuera los menos quejados. El buscador de Maps corre de a uno: si hay una búsqueda en curso devuelve 409 |
-| `GET /api/sector/dashboard`, `POST /api/sector/evidence` | Datos del panel (todos los análisis juntos) y las citas que respaldan un cruce |
+| `GET /api/sector/dashboard`, `POST /api/sector/evidence` | Datos del panel (todos los análisis juntos) y las citas que respaldan un cruce. Cada negocio trae hasta qué día llegan sus reseñas (`fetched_at`: el último período queda "en curso") y si ya está en Mis prospectos |
+| `POST /api/sector/prospects` | Lleva negocios del panel a Mis prospectos con lo que vio el buscador de Maps (web, teléfono, rating). Los nuevos arrancan "pendiente"; los que ya estaban no pierden su estado |
+| `POST /api/sector/context` | Datos públicos del rubro y su zona para cruzar con las reseñas (ver abajo) |
 | `GET /api/sector/deep`, `GET /api/sector/deep/{id}` | Corridas, progreso por etapa e informe |
 | `POST /api/sector/deep/{id}/stop` | Detiene y arma un informe parcial con lo ya analizado |
 | `GET /api/sector/deep/{id}/problem?theme=&problem=` | Toda la evidencia de un problema (citas con negocio, estrellas y fecha) |
+
+### Datos públicos para cruzar
+
+En el panel se activan como checks ("Cruzar con datos públicos"). Son fuentes abiertas y sin clave
+(`gmaps_scraper/public/`); se descargan la primera vez (~10 MB) y se guardan en `data/public/`:
+
+- **Precios del rubro**: IPC del INDEC por región y capítulo (datos.gob.ar, mensual). Compara cuánto subieron los precios del capítulo que corresponde al rubro contra la inflación general de la región, y lo cruza con las quejas de precios.
+- **Mercado en la zona**: establecimientos productivos del CEP XXI (Ministerio de Economía, por departamento y actividad CLAE; último año publicado: 2022). Cuenta los locales del rubro **con empleados registrados**: los monotributistas sin empleados no figuran, así que el mercado real es más grande.
+- La zona sale de la API **Georef** (datos.gob.ar) con el centro de los negocios de cada rubro. El rubro se traduce a su actividad CLAE y a su capítulo del IPC con una tabla (`public/rubros.py`); si no está, se buscan actividades por nombre.
+
+No hay una API pública con quejas por rubro para pymes: Defensa del Consumidor publica informes en PDF, las cámaras empresarias (CAME, Cámara de Comercio y Bolsa de Comercio de Córdoba) publican informes sin API, y el INTA trabaja datos agropecuarios.
 
 ## Logs
 
@@ -169,6 +182,7 @@ gmaps_scraper/
 │   └── database.py       # SQLite (historial de búsquedas, prospectos) + exportación .xlsx/.csv
 ├── analysis/             # Análisis básico del sector
 ├── deep/                 # Análisis profundo: oraciones, clasificador, descarga, unificación, informe, base (deep.db)
+├── public/               # Datos públicos para cruzar (INDEC, CEP XXI, Georef) con caché en disco
 ├── providers/            # Apify
 ├── llm/                  # Cliente de Groq (API compatible con OpenAI)
 ├── settings.py           # Claves de API desde .env
@@ -182,7 +196,8 @@ frontend/                 # Interfaz React (Vite + TypeScript), solo PC y modo o
     ├── api.ts            # Tipos y llamadas a la API
     ├── App.tsx           # Estructura, navegación y estado de las integraciones
     ├── search/           # Buscar negocios: mapa, formulario, progreso en vivo y resultados
-    └── deep/             # Análisis profundo: nuevo análisis, progreso, informe y evidencia
+    ├── deep/             # Análisis profundo: nuevo análisis, progreso, informe y evidencia
+    └── sector/           # Panel del sector: filtros, gráficos, lecturas y datos públicos
 ```
 
 ## Lead score

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import type { SectorContext } from "../api";
 import {
-  businessStats, EMPTY_FILTERS, heatmap, insights, kpis, monthsAgo, opportunities, slice, topProblems, trend, type Filters,
+  businessStats, compositions, EMPTY_FILTERS, heatmap, insights, kpis, monthsAgo, opportunities, periodEnd, publicInsights,
+  sectorCenters, slice, topProblems, trend, type Filters,
 } from "./data";
 import { dashboardFixture } from "./fixtures";
 
@@ -69,6 +71,57 @@ describe("panel del sector: cálculos", () => {
     expect(short.unit).toBe("mes");
     expect(short.buckets.map((b) => b.key)).toEqual(["2026-01", "2026-02", "2026-03", "2026-04", "2026-05"]);
     expect(short.buckets.every((b) => b.total === 3 && b.hits === 3)).toBe(true);
+  });
+
+  it("el último período queda marcado «en curso» si los datos se bajaron antes de que terminara", () => {
+    expect(periodEnd("2026 T4")).toBe("2026-12-31");
+    expect(periodEnd("2024-02")).toBe("2024-02-29");
+    // veterinarias: relevadas el 20 de mayo, así que mayo tiene solo 20 días de reseñas
+    const vets = trend(cut({ sectors: ["veterinarias"], period: "12m" }), null);
+    expect(vets.asOf).toBe("2026-05-20");
+    expect(vets.buckets.map((b) => b.partial)).toEqual([false, false, false, false, true]);
+    // todo junto: manda la descarga más reciente
+    const all = trend(cut(), null);
+    expect(all.buckets.at(-1)).toMatchObject({ key: "2026-05", partial: true });
+    expect(all.buckets.filter((b) => b.partial)).toHaveLength(1);
+    // peluquerías: relevadas en enero, diciembre ya había terminado
+    expect(trend(cut({ sectors: ["peluquerias"] }), null).buckets.some((b) => b.partial)).toBe(false);
+  });
+
+  it("composición para los gráficos circulares: cada reseña o negocio cae en una sola parte", () => {
+    const c = compositions(cut());
+    const values = (parts: { value: number }[]) => parts.map((p) => p.value);
+    expect(values(c.solvable)).toEqual([16, 14, 1]); // resolubles / solo trato o calidad / sin problema concreto
+    expect(values(c.stars)).toEqual([17, 13, 1]);
+    expect(values(c.gravity)).toEqual([0, 28, 2]); // la queja más grave de cada reseña con problemas
+    expect(values(c.web)).toEqual([2, 1, 1, 1]); // sin web / redes o agregador / propia / sin dato
+  });
+
+  it("cada rubro se ubica en el centro de sus negocios con coordenadas", () => {
+    expect(sectorCenters(data.businesses)).toEqual([
+      { sector: "peluquerias", lat: -31.41, lon: -64.19 },
+      { sector: "veterinarias", lat: expect.closeTo(-31.41), lon: expect.closeTo(-64.19) },
+    ]);
+  });
+
+  it("lecturas con datos públicos: precios del rubro contra la inflación y tamaño del mercado", () => {
+    const contexts: SectorContext[] = [
+      { sector: "veterinarias", zone: null, rubro: null,
+        precios: { region: "Región Pampeana", chapter: "Recreación y cultura", last_month: "2026-09", yoy: 0.4, yoy_general: 0.33,
+          mom: 0.02, mom_general: 0.02, series: [] },
+        mercado: { department: "Capital", province: "Córdoba", year: 2022, prev_year: 2021, rubro: "Veterinarias", guessed: false,
+          activities: [], establishments: 82, prev_establishments: 67, employment: 197, employees_per_establishment: 2.4 } },
+      { sector: "peluquerias", zone: null, rubro: null, precios: { region: "Región Pampeana", chapter: "Bienes y servicios varios",
+        last_month: "2026-09", yoy: 0.335, yoy_general: 0.33, mom: null, mom_general: null, series: [] }, mercado: { error: "sin datos" } },
+      { sector: "gomerias", zone: null, rubro: null, mercado: { error: "no está en el recorte" } },
+    ];
+    const text = publicInsights(cut(), contexts).map((i) => i.text);
+    expect(text).toEqual([
+      "Veterinarias: según el INDEC, recreación y cultura subió 40% en el último año (Región Pampeana), 7 puntos por encima de la inflación general (33%). 0% de sus reseñas negativas se quejan de precios o cobros.",
+      "Veterinarias: en Capital hay 82 locales del rubro con empleados registrados en 2022 (+15 contra 2021), con 2,4 empleados en promedio. Analizaste 3.",
+      "Peluquerias: según el INDEC, bienes y servicios varios subió 34% en el último año (Región Pampeana), en línea con la inflación general (33%). 7% de sus reseñas negativas se quejan de precios o cobros.",
+    ]);
+    expect(publicInsights(cut({ sectors: ["peluquerias"] }), contexts)).toHaveLength(1);
   });
 
   it("lecturas automáticas: dolor principal, cruce entre rubros, prospectos y muestra chica", () => {

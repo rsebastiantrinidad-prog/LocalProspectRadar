@@ -19,8 +19,10 @@ from gmaps_scraper.deep.taxonomy import PROMPT_VERSION, THEME_BY_CODE, THEMES
 MAX_EVIDENCE = 300
 
 
-def _maps_info(sources: Iterable[Path], ids: list[str]) -> dict[str, dict]:
-    """Lo último que vio el buscador de cada negocio (las fuentes que no existen se saltean)."""
+def latest_results(sources: Iterable[Path], ids: Iterable[str]) -> dict[str, dict]:
+    """Lo último que vio el buscador de Maps de cada negocio: la fila completa de su resultado más reciente.
+    Las fuentes van en orden de preferencia; las que no existen se saltean."""
+    ids = list(dict.fromkeys(ids))
     info: dict[str, dict] = {}
     for path in sources:
         if not Path(path).exists():
@@ -31,11 +33,10 @@ def _maps_info(sources: Iterable[Path], ids: list[str]) -> dict[str, dict]:
             for i in range(0, len(ids), 500):
                 chunk = ids[i:i + 500]
                 rows = conn.execute(
-                    f"""SELECT id, website_type, raw_website, rating, reviews_count, phone, address, latitude, longitude,
-                               detected_category, maps_url, MAX(rowid) AS _last
+                    f"""SELECT *, MAX(rowid) AS _last
                         FROM run_results WHERE id IN ({', '.join('?' for _ in chunk)}) GROUP BY id""", chunk)
                 for r in rows:
-                    info.setdefault(r["id"], {k: r[k] for k in r.keys() if k != "_last"})
+                    info.setdefault(r["id"], {k: r[k] for k in r.keys() if k not in ("_last", "run_id", "distance_km")})
         except sqlite3.OperationalError:
             pass  # una base sin la tabla todavía
         finally:
@@ -47,7 +48,8 @@ def _month(value: Optional[str]) -> Optional[str]:
     return value[:7] if value and len(value) >= 7 else None
 
 
-def dashboard_data(store: DeepStore, sources: Iterable[Path], version: str = PROMPT_VERSION) -> dict:
+def dashboard_data(store: DeepStore, sources: Iterable[Path], saved_ids: Iterable[str] = (),
+                   version: str = PROMPT_VERSION) -> dict:
     reviews = store.analyzed_reviews(version)
     problems = store.problem_rows(version)
     groups: dict[str, dict[tuple[int, str], str]] = {}
@@ -59,7 +61,9 @@ def dashboard_data(store: DeepStore, sources: Iterable[Path], version: str = PRO
         by_review.setdefault(p["review_id"], []).append([THEME_BY_CODE[p["theme"]].key, group, p["gravity"]])
 
     lead_ids = sorted({r["lead_id"] for r in reviews})
-    maps = _maps_info(sources, lead_ids)
+    maps = latest_results(sources, lead_ids)
+    fetched = store.last_fetched()
+    saved = set(saved_ids)
     analyzed: dict[str, int] = {}
     for r in reviews:
         analyzed[r["lead_id"]] = analyzed.get(r["lead_id"], 0) + 1
@@ -78,6 +82,9 @@ def dashboard_data(store: DeepStore, sources: Iterable[Path], version: str = PRO
             "website_type": m.get("website_type"), "website": m.get("raw_website"), "rating": m.get("rating"),
             "phone": m.get("phone"), "address": m.get("address"), "category": m.get("detected_category"),
             "lat": m.get("latitude"), "lon": m.get("longitude"), "maps_url": m.get("maps_url") or b["maps_url"],
+            # hasta cuándo llegan sus reseñas: el período en curso a esa fecha está incompleto
+            "fetched_at": (fetched.get(b["lead_id"]) or "")[:10] or None,
+            "saved": b["lead_id"] in saved,
         })
 
     return {

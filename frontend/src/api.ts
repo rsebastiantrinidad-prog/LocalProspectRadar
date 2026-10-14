@@ -268,6 +268,8 @@ export interface DashBusiness {
   lat: number | null;
   lon: number | null;
   maps_url: string | null;
+  fetched_at: string | null; // hasta qué día llegan sus reseñas (AAAA-MM-DD)
+  saved: boolean;            // ya está en Mis prospectos
 }
 
 // [id de reseña, negocio, estrellas, mes AAAA-MM, respondió el dueño, [[tema, problema, gravedad]]]
@@ -278,6 +280,55 @@ export interface DashboardData {
   sectors: string[];
   businesses: DashBusiness[];
   reviews: DashReview[];
+}
+
+// Datos públicos para cruzar con el panel: precios del rubro (IPC del INDEC) y mercado en la zona (CEP XXI).
+export type PublicSource = "precios" | "mercado";
+
+export interface PublicPrices {
+  region: string;
+  chapter: string;
+  last_month: string;
+  yoy: number | null;
+  yoy_general: number | null;
+  mom: number | null;
+  mom_general: number | null;
+  series: [string, number, number][]; // [mes, índice del rubro, índice general], los dos en 100 al comienzo
+}
+
+export interface PublicMarket {
+  department: string;
+  province: string;
+  year: number;
+  prev_year: number | null;
+  rubro: string | null;
+  guessed: boolean;
+  activities: { code: number; name: string; establishments: number; prev_establishments: number | null; employment: number }[];
+  establishments: number;
+  prev_establishments: number | null;
+  employment: number;
+  employees_per_establishment: number | null;
+}
+
+export interface Failed { error: string }
+
+export interface SectorContext {
+  sector: string;
+  zone: { provincia: string; departamento: string | null; municipio: string | null; region: string | null } | null;
+  rubro: { label: string; ipc_chapter: string | null } | null;
+  precios?: PublicPrices | Failed;
+  mercado?: PublicMarket | Failed;
+}
+
+export interface PublicSourceInfo { title: string; publisher: string; url: string; note: string }
+
+export interface ContextResponse {
+  sources: Partial<Record<PublicSource, PublicSourceInfo>>;
+  sectors: SectorContext[];
+}
+
+export function failed<T extends object>(x: T | Failed | undefined): x is Failed {
+  return !!x && "error" in x;
 }
 
 export interface EvidenceQuote extends Quote {
@@ -350,6 +401,10 @@ export const api = {
   deepRuns: () => request<DeepRun[]>("/api/sector/deep"),
   deepRun: (id: number) => request<DeepRun>(`/api/sector/deep/${id}`),
   dashboard: () => request<DashboardData>("/api/sector/dashboard"),
+  saveSectorProspects: (lead_ids: string[]) =>
+    request<{ saved: number; new: number; missing: string[] }>("/api/sector/prospects", post({ lead_ids })),
+  sectorContext: (body: { sources: PublicSource[]; sectors: { sector: string; lat: number | null; lon: number | null }[] }) =>
+    request<ContextResponse>("/api/sector/context", post(body)),
   evidence: (body: { lead_ids: string[]; theme?: string | null; problem?: string | null; since?: string | null; max_stars?: number }) =>
     request<{ quotes: EvidenceQuote[] }>("/api/sector/evidence", post(body)),
   estimate: (body: SectorIn) => request<SectorEstimate>("/api/sector/deep/estimate", post(body)),

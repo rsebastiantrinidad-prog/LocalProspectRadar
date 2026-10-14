@@ -107,3 +107,31 @@ def test_dashboard_joins_everything_captured_for_crossing(make_client, configure
     assert quotes == sorted(quotes, key=lambda q: q["date"], reverse=True), "más nuevas primero"
     assert client.post("/api/sector/evidence", json={"lead_ids": ids, "since": "2099-01"}).json()["quotes"] == []
     assert client.post("/api/sector/evidence", json={"lead_ids": ids, "since": "enero"}).status_code == 422
+
+
+def test_dashboard_businesses_go_to_my_prospects(make_client, configured):
+    client = make_client(n=3, deep_engine_factory=fake_engine)
+    finished(client, client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1}).json()["id"])
+    biz = client.get("/api/sector/dashboard").json()["businesses"]
+    assert all(not b["saved"] and len(b["fetched_at"]) == 10 for b in biz), "con la fecha hasta la que llegan sus reseñas"
+
+    ids = [b["id"] for b in biz]
+    r = client.post("/api/sector/prospects", json={"lead_ids": ids[:2] + ["no-existe"]})
+    assert r.status_code == 200 and r.json() == {"saved": 2, "new": 2, "missing": ["no-existe"]}
+    prospects = {p["id"]: p for p in client.get("/api/prospects").json()}
+    assert set(prospects) == set(ids[:2])
+    # con lo que vio el buscador de Maps: web, teléfono y rating
+    original = {b["id"]: b for b in biz}
+    for lead_id, p in prospects.items():
+        assert p["status"] == "pendiente" and p["phone"] == original[lead_id]["phone"]
+        assert p["website_type"] == original[lead_id]["website_type"] and p["query_category"]
+    events = client.get(f"/api/prospects/{ids[0]}/events").json()
+    assert events[0]["detail"] == "Guardado desde el análisis del sector (peluquerías)"
+
+    # el panel ya los marca, y guardarlos otra vez no duplica ni reinicia su seguimiento
+    client.patch(f"/api/prospects/{ids[0]}", json={"status": "contactado"})
+    assert {b["id"] for b in client.get("/api/sector/dashboard").json()["businesses"] if b["saved"]} == set(ids[:2])
+    again = client.post("/api/sector/prospects", json={"lead_ids": ids})
+    assert again.json() == {"saved": 3, "new": 1, "missing": []}
+    assert next(p for p in client.get("/api/prospects").json() if p["id"] == ids[0])["status"] == "contactado"
+    assert client.post("/api/sector/prospects", json={"lead_ids": []}).status_code == 422

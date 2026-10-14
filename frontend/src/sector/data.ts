@@ -1,7 +1,7 @@
 // Filtros, cruces y lecturas del panel del sector. Todo se calcula en el navegador sobre lo que devuelve
 // /api/sector/dashboard, así filtrar es instantáneo y todos los gráficos muestran el mismo recorte.
 
-import type { DashboardData, DashBusiness } from "../api";
+import { failed, type DashboardData, type DashBusiness, type SectorContext } from "../api";
 
 // --------------------------------------------------------------------------- dolores y soluciones
 
@@ -74,6 +74,7 @@ export interface Slice {
   byBusiness: Map<string, Rev[]>;
   since: string | null;
   sectors: string[];
+  asOf: string | null; // hasta qué día llegan los datos del recorte (la descarga más reciente)
 }
 
 export function slice(data: DashboardData, f: Filters, now = new Date()): Slice {
@@ -99,9 +100,11 @@ export function slice(data: DashboardData, f: Filters, now = new Date()): Slice 
     byBusiness.set(lead, [...(byBusiness.get(lead) ?? []), rev]);
   }
   const businesses = [...byBusiness.keys()].map((id) => candidates.get(id)!);
+  const fetched = businesses.map((b) => b.fetched_at).filter(Boolean).sort() as string[];
   return {
     businesses, byId: new Map(businesses.map((b) => [b.id, b])), reviews, byBusiness, since,
     sectors: [...new Set(businesses.map((b) => b.sector))].sort((a, b) => a.localeCompare(b, "es")),
+    asOf: fetched.length ? fetched[fetched.length - 1] : null,
   };
 }
 
@@ -174,9 +177,18 @@ const QUARTER = (m: string) => `${m.slice(0, 4)} T${Math.floor((Number(m.slice(5
 
 const TREND_MONTHS = 24; // reseñas viejas y sueltas aplastarían el gráfico: se muestran los últimos 2 años con datos
 
+/** Último día de un período ("2026-10" o "2026 T4"), como AAAA-MM-DD. */
+export function periodEnd(key: string): string {
+  const y = Number(key.slice(0, 4));
+  const m = key.includes("T") ? Number(key.slice(key.indexOf("T") + 1)) * 3 : Number(key.slice(5, 7));
+  return `${y}-${String(m).padStart(2, "0")}-${String(new Date(y, m, 0).getDate()).padStart(2, "0")}`;
+}
+
+export interface TrendBucket { key: string; total: number; hits: number; partial: boolean }
+
 export function trend(s: Slice, theme: string | null) {
   const all = s.reviews.map((r) => r.month).filter(Boolean).sort() as string[];
-  if (!all.length) return { buckets: [], unit: "mes" as const, capped: false };
+  if (!all.length) return { buckets: [] as TrendBucket[], unit: "mes" as const, capped: false, asOf: s.asOf };
   const [ly, lm] = all[all.length - 1].split("-").map(Number);
   const start = monthsAgo(TREND_MONTHS, new Date(ly, lm - 1, 15));
   const months = all.filter((m) => m >= start);
@@ -194,7 +206,11 @@ export function trend(s: Slice, theme: string | null) {
     if (keys[keys.length - 1] !== key) keys.push(key);
   }
   const test = theme ? (p: Problem) => p.theme === theme : (p: Problem) => SOLVABLE.has(p.theme);
-  const buckets = keys.map((key) => ({ key, total: 0, hits: 0 }));
+  // el último período está "en curso" si los datos se descargaron antes de que terminara: tiene menos
+  // reseñas porque faltan días, no porque haya menos quejas
+  const buckets: TrendBucket[] = keys.map((key, i) => ({
+    key, total: 0, hits: 0, partial: i === keys.length - 1 && s.asOf != null && s.asOf < periodEnd(key),
+  }));
   const index = new Map(keys.map((k, i) => [k, i]));
   for (const r of s.reviews) {
     if (!r.month || r.month < start) continue;
@@ -202,7 +218,68 @@ export function trend(s: Slice, theme: string | null) {
     b.total += 1;
     if (mentions(r, test)) b.hits += 1;
   }
-  return { buckets, unit: quarterly ? ("trimestre" as const) : ("mes" as const), capped };
+  return { buckets, unit: quarterly ? ("trimestre" as const) : ("mes" as const), capped, asOf: s.asOf };
+}
+
+// --------------------------------------------------------------------------- composición (gráficos circulares)
+
+export interface Part { key: string; label: string; value: number }
+
+/** Partes de un todo, para los gráficos circulares: cada reseña (o negocio) cae en una sola parte. */
+export function compositions(s: Slice) {
+  const solv = { resoluble: 0, operacion: 0, ninguno: 0 };
+  const stars = [0, 0, 0];
+  const gravity = [0, 0, 0];
+  for (const r of s.reviews) {
+    if (mentions(r, (p) => SOLVABLE.has(p.theme))) solv.resoluble += 1;
+    else if (r.problems.length) solv.operacion += 1;
+    else solv.ninguno += 1;
+    if (r.stars >= 1 && r.stars <= 3) stars[r.stars - 1] += 1;
+    if (r.problems.length) gravity[Math.max(...r.problems.map((p) => p.gravity)) - 1] += 1;
+  }
+  const web = { none: 0, partial: 0, own: 0, unknown: 0 };
+  for (const b of s.businesses) {
+    if (b.website_type == null) web.unknown += 1;
+    else if (b.website_type === "none") web.none += 1;
+    else if (b.website_type === "custom_domain") web.own += 1;
+    else web.partial += 1;
+  }
+  const parts = {
+    solvable: [
+      { key: "resoluble", label: "Con dolores resolubles", value: solv.resoluble },
+      { key: "operacion", label: "Solo trato o calidad", value: solv.operacion },
+      { key: "ninguno", label: "Sin problema concreto", value: solv.ninguno },
+    ],
+    web: [
+      { key: "none", label: "Sin web", value: web.none },
+      { key: "partial", label: "Solo redes o agregador", value: web.partial },
+      { key: "own", label: "Web propia", value: web.own },
+      { key: "unknown", label: "Sin dato", value: web.unknown },
+    ],
+    stars: [1, 2, 3].map((n) => ({ key: String(n), label: `${n}★`, value: stars[n - 1] })),
+    gravity: [
+      { key: "1", label: "Leve", value: gravity[0] },
+      { key: "2", label: "Seria", value: gravity[1] },
+      { key: "3", label: "Muy grave", value: gravity[2] },
+    ],
+  };
+  return parts satisfies Record<string, Part[]>;
+}
+
+// --------------------------------------------------------------------------- datos públicos
+
+/** Dónde está cada rubro: el centro (mediana) de sus negocios con ubicación. */
+export function sectorCenters(businesses: DashBusiness[]): { sector: string; lat: number | null; lon: number | null }[] {
+  const median = (xs: number[]) => {
+    const v = [...xs].sort((a, b) => a - b);
+    if (!v.length) return null;
+    return v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
+  };
+  const sectors = [...new Set(businesses.map((b) => b.sector))].sort((a, b) => a.localeCompare(b, "es"));
+  return sectors.map((sector) => {
+    const located = businesses.filter((b) => b.sector === sector && b.lat != null && b.lon != null);
+    return { sector, lat: median(located.map((b) => b.lat!)), lon: median(located.map((b) => b.lon!)) };
+  });
 }
 
 // --------------------------------------------------------------------------- negocios
@@ -260,7 +337,10 @@ export function opportunities(s: Slice) {
 
 // --------------------------------------------------------------------------- lecturas automáticas
 
-export interface Insight { kind: "pain" | "severe" | "solvable" | "reputation" | "sector" | "trend" | "prospects" | "sample"; text: string }
+export interface Insight {
+  kind: "pain" | "severe" | "solvable" | "reputation" | "sector" | "trend" | "prospects" | "sample" | "prices" | "market";
+  text: string;
+}
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 
@@ -329,6 +409,36 @@ export function insights(s: Slice, themes: { key: string; title: string }[], f: 
     if (Math.abs(b - a) >= 0.1) {
       const what = f.theme ? `las quejas de ${title(f.theme)}` : "los dolores resolubles";
       out.push({ kind: "trend", text: `En el último año ${b > a ? "crecieron" : "bajaron"} ${what}: de ${pct(a)} a ${pct(b)} de las reseñas negativas.` });
+    }
+  }
+  return out;
+}
+
+// --------------------------------------------------------------------------- lecturas con datos públicos
+
+const points = (x: number) => `${Math.abs(Math.round(x * 100))} puntos`;
+const upper = (text: string) => (text ? text[0].toUpperCase() + text.slice(1) : text);
+
+/** Lecturas que cruzan las reseñas de cada rubro con los datos públicos de su zona. */
+export function publicInsights(s: Slice, contexts: SectorContext[]): Insight[] {
+  const out: Insight[] = [];
+  for (const c of contexts) {
+    if (!s.sectors.includes(c.sector)) continue;
+    const revs = s.reviews.filter((r) => s.byId.get(r.lead)?.sector === c.sector);
+    const p = c.precios;
+    if (p && !failed(p) && p.yoy != null && p.yoy_general != null && revs.length) {
+      const gap = p.yoy - p.yoy_general;
+      const price = share(revs.filter((r) => mentions(r, (x) => x.theme === "precios")).length, revs.length);
+      const versus = Math.abs(gap) < 0.03 ? "en línea con" : gap > 0 ? `${points(gap)} por encima de` : `${points(gap)} por debajo de`;
+      out.push({ kind: "prices", text: `${upper(c.sector)}: según el INDEC, ${p.chapter.toLowerCase()} subió ${pct(p.yoy)} en el último año (${p.region}), ${versus} la inflación general (${pct(p.yoy_general)}). ${pct(price)} de sus reseñas negativas se quejan de precios o cobros.` });
+    }
+    const m = c.mercado;
+    if (m && !failed(m)) {
+      const analyzed = s.businesses.filter((b) => b.sector === c.sector).length;
+      const delta = m.prev_establishments != null ? m.establishments - m.prev_establishments : null;
+      const change = delta == null || delta === 0 ? "" : ` (${delta > 0 ? "+" : ""}${delta} contra ${m.prev_year})`;
+      const size = m.employees_per_establishment != null ? `, con ${m.employees_per_establishment.toLocaleString("es-AR")} empleados en promedio` : "";
+      out.push({ kind: "market", text: `${upper(c.sector)}: en ${m.department} hay ${m.establishments} locales del rubro con empleados registrados en ${m.year}${change}${size}. Analizaste ${analyzed}.` });
     }
   }
   return out;

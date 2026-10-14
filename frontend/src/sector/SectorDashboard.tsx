@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { api, type DashboardData, type EvidenceQuote } from "../api";
+import {
+  api, failed, type ContextResponse, type DashboardData, type EvidenceQuote, type PublicSource, type SectorContext,
+} from "../api";
 import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Spinner } from "../components/ui";
-import { capitalize, date, num } from "../format";
+import { capitalize, date, monthYear, num, plural } from "../format";
 import { Stars } from "../deep/labels";
-import { WEB } from "../search/web";
-import { ChartCard, Heatmap, HBars, Scatter, TrendChart, VIZ } from "./charts";
+import { WEB, WEB_ORDER } from "../search/web";
+import { ChartCard, Donut, Heatmap, HBars, IndexChart, ORDINAL, Scatter, TrendChart, VIZ } from "./charts";
 import {
-  businessStats, EMPTY_FILTERS, FAMILIES, heatmap, insights, kpis, opportunities, ownSite, PERIODS, slice, topProblems, trend,
-  type BusinessStat, type Filters, type Insight,
+  businessStats, compositions, EMPTY_FILTERS, FAMILIES, heatmap, insights, kpis, opportunities, ownSite, PERIODS,
+  publicInsights, sectorCenters, slice, topProblems, trend,
+  type BusinessStat, type Filters, type Insight, type Part, type Slice,
 } from "./data";
-import { WEB_ORDER } from "../search/web";
 
 const BIZ_COLUMNS: Column<BusinessStat>[] = [
   { key: "name", label: "Negocio", value: (b) => b.business.name },
@@ -25,10 +27,40 @@ const BIZ_COLUMNS: Column<BusinessStat>[] = [
 const NO_ROWS: BusinessStat[] = [];
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
+const signedPct = (x: number) => `${x > 0 ? "+" : ""}${Math.round(x * 100)}%`;
 const pctCell = (x: number) => ({ display: pct(x), value: x });
+const partRows = (parts: Part[]) => {
+  const total = parts.reduce((n, p) => n + p.value, 0) || 1;
+  return parts.map((p) => [p.label, p.value, pctCell(p.value / total)]);
+};
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+// --------------------------------------------------------------------------- datos públicos (qué cruzar)
+
+const PUBLIC_OPTIONS: { key: PublicSource; label: string; hint: string }[] = [
+  { key: "precios", label: "Precios del rubro (INDEC)", hint: "IPC por región y capítulo: cuánto subieron los precios del rubro contra la inflación general" },
+  { key: "mercado", label: "Mercado en la zona (CEP XXI)", hint: "Cuántos locales del rubro con empleados registrados hay en el departamento" },
+];
+const PUBLIC_KEY = "lpr.sector.public";
+
+function loadPublic(): PublicSource[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(PUBLIC_KEY) ?? "[]");
+    return Array.isArray(v) ? PUBLIC_OPTIONS.map((o) => o.key).filter((k) => v.includes(k)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePublic(v: PublicSource[]) {
+  try {
+    localStorage.setItem(PUBLIC_KEY, JSON.stringify(v));
+  } catch {
+    // sin almacenamiento: la elección dura lo que la pestaña
+  }
 }
 
 // --------------------------------------------------------------------------- evidencia (citas)
@@ -102,8 +134,12 @@ function EvidenceDrawer({ query, since, maxStars, themeTitle, onClose }: {
 
 // --------------------------------------------------------------------------- filtros
 
-function FilterBar({ data, filters, set }: { data: DashboardData; filters: Filters; set: (f: Partial<Filters>) => void }) {
-  const toggle = <T,>(list: T[], v: T) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
+const toggleIn = <T,>(list: T[], v: T) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
+
+function FilterBar({ data, filters, set, sources, onSources }: {
+  data: DashboardData; filters: Filters; set: (f: Partial<Filters>) => void;
+  sources: PublicSource[]; onSources: (v: PublicSource[]) => void;
+}) {
   const dirty = JSON.stringify(filters) !== JSON.stringify(EMPTY_FILTERS);
   return (
     <div className="dash-filters" role="group" aria-label="Filtros">
@@ -112,7 +148,7 @@ function FilterBar({ data, filters, set }: { data: DashboardData; filters: Filte
         <div className="row wrap" style={{ gap: 6 }}>
           {data.sectors.map((s) => (
             <button key={s} className={`chip${filters.sectors.includes(s) ? " teal selected" : ""}`} aria-pressed={filters.sectors.includes(s)}
-              onClick={() => set({ sectors: toggle(filters.sectors, s) })}>{s}</button>
+              onClick={() => set({ sectors: toggleIn(filters.sectors, s) })}>{s}</button>
           ))}
         </div>
       </div>
@@ -127,7 +163,7 @@ function FilterBar({ data, filters, set }: { data: DashboardData; filters: Filte
         <div className="row" style={{ gap: 6 }}>
           {[1, 2, 3].map((n) => (
             <button key={n} className={`chip${filters.stars.includes(n) ? " teal selected" : ""}`} aria-pressed={filters.stars.includes(n)}
-              onClick={() => set({ stars: toggle(filters.stars, n) })}>{n}★</button>
+              onClick={() => set({ stars: toggleIn(filters.stars, n) })}>{n}★</button>
           ))}
         </div>
       </div>
@@ -154,14 +190,99 @@ function FilterBar({ data, filters, set }: { data: DashboardData; filters: Filte
           {data.themes.filter((t) => t.key !== "otro").map((t) => <option key={t.key} value={t.key}>{t.title}</option>)}
         </select>
       </div>
+      <div className="filter-group public-checks">
+        <span className="filter-label">Cruzar con datos públicos</span>
+        <div className="row wrap" style={{ gap: 12 }}>
+          {PUBLIC_OPTIONS.map((o) => (
+            <label key={o.key} className="check small" title={o.hint} style={{ alignItems: "center" }}>
+              <input type="checkbox" checked={sources.includes(o.key)} onChange={() => onSources(toggleIn(sources, o.key))} />
+              <span>{o.label}</span>
+            </label>
+          ))}
+        </div>
+      </div>
       {dirty && <button className="btn btn-ghost btn-sm" onClick={() => set(EMPTY_FILTERS)}>Limpiar filtros</button>}
     </div>
   );
 }
 
 const INSIGHT_ICON: Record<Insight["kind"], string> = {
-  pain: "●", severe: "▲", solvable: "◆", reputation: "✉", sector: "⇄", trend: "↗", prospects: "★", sample: "!",
+  pain: "●", severe: "▲", solvable: "◆", reputation: "✉", sector: "⇄", trend: "↗", prospects: "★", sample: "!", prices: "$", market: "⌂",
 };
+
+// --------------------------------------------------------------------------- datos públicos (tarjetas)
+
+function PublicCard({ c, s }: { c: SectorContext; s: Slice }) {
+  const revs = s.reviews.filter((r) => s.byId.get(r.lead)?.sector === c.sector);
+  const priceShare = revs.length ? revs.filter((r) => r.problems.some((p) => p.theme === "precios")).length / revs.length : 0;
+  const analyzed = s.businesses.filter((b) => b.sector === c.sector).length;
+  const where = c.zone ? [c.zone.departamento, c.zone.provincia].filter(Boolean).join(", ") : "sin ubicación";
+  const p = c.precios, m = c.mercado;
+  return (
+    <article className="public-card" aria-label={`Datos públicos: ${c.sector}`}>
+      <header>
+        <h3>{capitalize(c.sector)}</h3>
+        <span className="small faint">{where}{c.rubro ? ` · rubro oficial: ${c.rubro.label}` : ""}</span>
+      </header>
+      {p && (failed(p) ? <p className="small faint">Precios: {p.error}</p> : (
+        <div className="public-block">
+          <span className="filter-label">Precios · {p.chapter} · {p.region}</span>
+          <div className="public-stats">
+            <div><strong>{p.yoy != null ? signedPct(p.yoy) : "—"}</strong><span>el rubro en 12 meses</span></div>
+            <div><strong className="muted">{p.yoy_general != null ? signedPct(p.yoy_general) : "—"}</strong><span>inflación general</span></div>
+            <div><strong>{pct(priceShare)}</strong><span>de sus quejas son de precios</span></div>
+          </div>
+          <IndexChart series={p.series} label={p.chapter} baseLabel="Nivel general" />
+          <span className="small faint">Índice: 100 = {monthYear(`${p.series[0][0]}-01`)}. Último dato del INDEC: {monthYear(`${p.last_month}-01`)}.</span>
+        </div>
+      ))}
+      {m && (failed(m) ? <p className="small faint">Mercado: {m.error}</p> : (
+        <div className="public-block">
+          <span className="filter-label">Mercado · {m.department} · {m.year}</span>
+          <div className="public-stats">
+            <div><strong>{num(m.establishments)}</strong><span>locales con empleados</span></div>
+            <div>
+              <strong>{m.prev_establishments != null ? `${m.establishments - m.prev_establishments > 0 ? "+" : ""}${num(m.establishments - m.prev_establishments)}` : "—"}</strong>
+              <span>contra {m.prev_year ?? "el año anterior"}</span>
+            </div>
+            <div><strong>{m.employees_per_establishment?.toLocaleString("es-AR") ?? "—"}</strong><span>empleados por local</span></div>
+            <div><strong>{num(analyzed)}</strong><span>analizaste</span></div>
+          </div>
+          <ul className="public-acts small muted">
+            {m.activities.map((a) => <li key={a.code}>{a.name} <span className="faint">· {num(a.establishments)}</span></li>)}
+          </ul>
+          {m.guessed && <span className="small faint">Actividad deducida por el nombre del rubro: tomala como aproximada.</span>}
+        </div>
+      ))}
+    </article>
+  );
+}
+
+function PublicSection({ context, s }: { context: { data?: ContextResponse; error?: string } | null; s: Slice }) {
+  const cards = context?.data?.sectors.filter((c) => s.sectors.includes(c.sector)) ?? [];
+  return (
+    <section className="card" aria-label="Datos públicos del rubro">
+      <div className="card-header">
+        <div>
+          <h2>Datos públicos del rubro</h2>
+          <p>Lo que dicen fuentes oficiales de cada rubro y su zona, para leer las quejas con contexto.</p>
+        </div>
+      </div>
+      {context?.error ? <Alert kind="error">{context.error}</Alert> : !context?.data ? (
+        <Spinner label="Consultando INDEC y CEP XXI… la primera vez descarga unos 10 MB." />
+      ) : (
+        <>
+          <div className="public-grid">{cards.map((c) => <PublicCard key={c.sector} c={c} s={s} />)}</div>
+          <ul className="public-sources small faint">
+            {Object.entries(context.data.sources).map(([k, src]) => (
+              <li key={k}><a href={src!.url} target="_blank" rel="noreferrer">{src!.publisher}</a>: {src!.note}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
 
 // --------------------------------------------------------------------------- panel
 
@@ -170,6 +291,11 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
   const [evidence, setEvidence] = useState<EvidenceQuery | null>(null);
+  const [sources, setSources] = useState<PublicSource[]>(loadPublic);
+  const [context, setContext] = useState<{ key: string; data?: ContextResponse; error?: string } | null>(null);
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [saving, setSaving] = useState(false);
+  const [saveMsg, setSaveMsg] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
   useEffect(() => {
     api.dashboard().then(setData).catch((e) => setError(errorText(e)));
@@ -178,6 +304,21 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
   const set = useCallback((f: Partial<Filters>) => setFilters((prev) => ({ ...prev, ...f })), []);
   const close = useCallback(() => setEvidence(null), []);
   const themeTitle = useCallback((k: string) => data?.themes.find((t) => t.key === k)?.title ?? k, [data]);
+  const chooseSources = useCallback((v: PublicSource[]) => { setSources(v); savePublic(v); }, []);
+
+  // datos públicos: se piden una vez por rubro (con el centro de todos sus negocios), no en cada filtro
+  const contextKey = useMemo(() => (data && sources.length ? JSON.stringify([sources, sectorCenters(data.businesses)]) : ""), [data, sources]);
+  useEffect(() => {
+    if (!contextKey) return;
+    let alive = true;
+    const [srcs, sectors] = JSON.parse(contextKey);
+    setContext({ key: contextKey });
+    api.sectorContext({ sources: srcs, sectors })
+      .then((d) => alive && setContext({ key: contextKey, data: d }))
+      .catch((e) => alive && setContext({ key: contextKey, error: errorText(e) }));
+    return () => { alive = false; };
+  }, [contextKey]);
+  const ctx = contextKey && context?.key === contextKey ? context : null;
 
   const s = useMemo(() => (data ? slice(data, filters) : null), [data, filters]);
   const view = useMemo(() => {
@@ -190,8 +331,13 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
       biz: businessStats(s),
       opp: opportunities(s),
       ins: insights(s, data.themes, filters),
+      comp: compositions(s),
     };
   }, [data, s, filters]);
+  const readings = useMemo(
+    () => (view && s ? [...view.ins, ...(ctx?.data ? publicInsights(s, ctx.data.sectors) : [])] : []),
+    [view, s, ctx],
+  );
   const { sorted: sortedBiz, sort, toggle: sortBy } = useSort(view?.biz ?? NO_ROWS, BIZ_COLUMNS, { key: "solvable", dir: "desc" });
 
   if (error) return <Alert kind="error">{error}</Alert>;
@@ -211,10 +357,37 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
     setEvidence({ title: problem, subtitle: `${themeTitle(theme)} · ${scopeText}`, leads, theme, problem });
   const accentLabel = filters.theme ? `Con quejas de ${themeTitle(filters.theme).toLowerCase()}` : "Con dolores resolubles";
 
+  // selección para llevar a Mis prospectos (los ya guardados no se marcan)
+  const selectable = sortedBiz.filter((b) => !b.business.saved);
+  const selected = selectable.filter((b) => checked.has(b.business.id)).map((b) => b.business.id);
+  const allChecked = selectable.length > 0 && selectable.every((b) => checked.has(b.business.id));
+  const toggleOne = (id: string) => setChecked((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const toggleAll = () => setChecked(allChecked ? new Set() : new Set(selectable.map((b) => b.business.id)));
+
+  async function saveSelected() {
+    setSaving(true);
+    setSaveMsg(null);
+    try {
+      const r = await api.saveSectorProspects(selected);
+      const done = new Set(selected.filter((id) => !r.missing.includes(id)));
+      setData((d) => d && { ...d, businesses: d.businesses.map((b) => (done.has(b.id) ? { ...b, saved: true } : b)) });
+      setChecked(new Set());
+      const lost = r.missing.length ? ` ${plural(r.missing.length, "negocio no tiene", "negocios no tienen")} datos de Maps y no se guardó.` : "";
+      setSaveMsg({ kind: "info", text: `${plural(r.saved, "negocio guardado", "negocios guardados")} en Mis prospectos.${lost}` });
+    } catch (e) {
+      setSaveMsg({ kind: "error", text: errorText(e) });
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <div className="stack dash">
-      <FilterBar data={data} filters={filters} set={set} />
+      <FilterBar data={data} filters={filters} set={set} sources={sources} onSources={chooseSources} />
 
       {!s.reviews.length ? <div className="card empty">Ninguna reseña coincide con estos filtros.</div> : (
         <>
@@ -231,16 +404,38 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
               <div className="stat-hint">de las reseñas negativas</div></div>
           </div>
 
-          {view.ins.length > 0 && (
+          {readings.length > 0 && (
             <section className="card insights" aria-label="Lo que dicen los datos">
               <div className="card-header"><div><h2>Lo que dicen los datos</h2><p>Lecturas automáticas sobre el recorte actual: cambian con los filtros.</p></div></div>
               <ul>
-                {view.ins.map((i) => (
-                  <li key={i.kind} className={`insight ${i.kind}`}><span className="insight-icon" aria-hidden>{INSIGHT_ICON[i.kind]}</span>{i.text}</li>
+                {readings.map((i, n) => (
+                  <li key={`${i.kind}-${n}`} className={`insight ${i.kind}`}><span className="insight-icon" aria-hidden>{INSIGHT_ICON[i.kind]}</span>{i.text}</li>
                 ))}
               </ul>
             </section>
           )}
+
+          <div className="dash-donuts">
+            <ChartCard title="¿Se resuelve con tecnología?" subtitle="Reseñas negativas según sus dolores"
+              table={{ head: ["Parte", "Reseñas", "%"], rows: partRows(view.comp.solvable) }}>
+              <Donut parts={view.comp.solvable} colors={[VIZ.blue, VIZ.orange, VIZ.muted]} unit="reseñas" />
+            </ChartCard>
+            <ChartCard title="Presencia web" subtitle="Negocios del recorte"
+              table={{ head: ["Parte", "Negocios", "%"], rows: partRows(view.comp.web) }}>
+              <Donut parts={view.comp.web} colors={[VIZ.orange, VIZ.aqua, VIZ.blue, VIZ.muted]} unit="negocios" />
+            </ChartCard>
+            <ChartCard title="Estrellas" subtitle="Clic en una parte para filtrar"
+              table={{ head: ["Parte", "Reseñas", "%"], rows: partRows(view.comp.stars) }}>
+              <Donut parts={view.comp.stars} colors={[ORDINAL[2], ORDINAL[1], ORDINAL[0]]} unit="reseñas"
+                onSelect={(k) => set({ stars: filters.stars.length === 1 && filters.stars[0] === Number(k) ? [] : [Number(k)] })} />
+            </ChartCard>
+            <ChartCard title="Gravedad" subtitle="La queja más grave de cada reseña"
+              table={{ head: ["Parte", "Reseñas", "%"], rows: partRows(view.comp.gravity) }}>
+              <Donut parts={view.comp.gravity} colors={ORDINAL} unit="con problemas" />
+            </ChartCard>
+          </div>
+
+          {sources.length > 0 && <PublicSection context={ctx} s={s} />}
 
           <div className="dash-grid">
             <ChartCard title="Temas por rubro"
@@ -303,8 +498,9 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
           <div className="dash-grid">
             <ChartCard title="Evolución"
               subtitle={`Reseñas negativas por ${view.tr.unit} y cuántas ${filters.theme ? `hablan de ${themeTitle(filters.theme).toLowerCase()}` : "tienen dolores resolubles"}${view.tr.capped ? " (últimos 2 años con datos)" : ""}.`}
-              table={{ head: [capitalize(view.tr.unit), "Reseñas negativas", accentLabel], rows: view.tr.buckets.map((b) => [b.key, b.total, b.hits]) }}>
-              <TrendChart buckets={view.tr.buckets} accentLabel={accentLabel} />
+              table={{ head: [capitalize(view.tr.unit), "Reseñas negativas", accentLabel],
+                rows: view.tr.buckets.map((b) => [b.partial ? `${b.key} (en curso)` : b.key, b.total, b.hits]) }}>
+              <TrendChart buckets={view.tr.buckets} accentLabel={accentLabel} asOf={view.tr.asOf} />
             </ChartCard>
 
             <ChartCard title="Negocios: quejas y dolores resolubles"
@@ -334,16 +530,36 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
 
           <section className="card" aria-label="Negocios">
             <div className="card-header">
-              <div><h2>Negocios</h2><p>Los negocios del recorte con sus dolores. Tocá un encabezado para ordenar y un negocio para ver sus citas.</p></div>
+              <div>
+                <h2>Negocios</h2>
+                <p>Los negocios del recorte con sus dolores. Marcá los que quieras trabajar y guardalos en Mis prospectos; tocá un negocio para ver sus citas.</p>
+              </div>
+              <button className="btn btn-primary btn-sm" disabled={!selected.length || saving} onClick={saveSelected}>
+                {saving ? "Guardando…" : `Guardar en Mis prospectos${selected.length ? ` (${selected.length})` : ""}`}
+              </button>
             </div>
+            {saveMsg && (
+              <Alert kind={saveMsg.kind}>
+                {saveMsg.text} {saveMsg.kind === "info" && <a href="#/prospectos">Ver Mis prospectos</a>}
+              </Alert>
+            )}
             <div className="table-wrap">
               <table>
-                <SortableHead columns={BIZ_COLUMNS} sort={sort} onSort={sortBy} after={<th />} />
+                <SortableHead columns={BIZ_COLUMNS} sort={sort} onSort={sortBy}
+                  before={<th><input type="checkbox" checked={allChecked} disabled={!selectable.length} onChange={toggleAll} aria-label="Marcar todos los del recorte" /></th>}
+                  after={<th />} />
                 <tbody>
                   {sortedBiz.map((b) => (
                     <tr key={b.business.id} className="clickable"
                       onClick={() => setEvidence({ title: b.business.name, subtitle: `${b.business.sector} · todas sus quejas`, leads: [b.business.id], theme: filters.theme })}>
-                      <td><div className="lead-name">{b.business.name}</div><div className="small faint">{b.business.sector}{b.business.phone ? ` · ${b.business.phone}` : ""}</div></td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <input type="checkbox" checked={b.business.saved || checked.has(b.business.id)} disabled={b.business.saved}
+                          onChange={() => toggleOne(b.business.id)} aria-label={`Marcar ${b.business.name}`} />
+                      </td>
+                      <td>
+                        <div className="lead-name">{b.business.name}{b.business.saved && <span className="chip teal" style={{ marginLeft: 6 }}>✓ En prospectos</span>}</div>
+                        <div className="small faint">{b.business.sector}{b.business.phone ? ` · ${b.business.phone}` : ""}</div>
+                      </td>
                       <td>{b.business.website_type ? <span className={`chip ${WEB[b.business.website_type].chip}`}>{WEB[b.business.website_type].label}</span> : <span className="faint">sin dato</span>}</td>
                       <td className="right num">{b.business.rating != null ? `★ ${b.business.rating.toLocaleString("es-AR")}` : "—"}</td>
                       <td className="right num">{b.business.negative_ratio != null ? pct(b.business.negative_ratio) : "—"}</td>
