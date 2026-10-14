@@ -16,17 +16,21 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from gmaps_scraper.api.deep import DeepRunner, load_sector_rows, register_deep_routes
-from gmaps_scraper.api.runner import CommandBuilder, SearchRunner, default_command
+from gmaps_scraper.api.runner import SearchRunner
+from gmaps_scraper.proc import CommandBuilder, default_command
 from gmaps_scraper.api.schemas import (
     IdsIn,
     LeadOut,
     LogFileOut,
     LogTailOut,
+    ProspectEventOut,
+    ProspectUpdateIn,
     RemovedOut,
     SavedOut,
     SearchIn,
     SearchOut,
     StatsOut,
+    ZonePreviewIn,
 )
 from gmaps_scraper.config import (
     DEFAULT_CATEGORIES,
@@ -40,15 +44,18 @@ from gmaps_scraper.config import (
     RUNS_DIR,
 )
 from gmaps_scraper.analysis.sector import analyze_sector
+from gmaps_scraper.core.grid import grid_from_bbox, grid_from_center
 from gmaps_scraper.deep.pipeline import DeepAnalysis
 from gmaps_scraper.deep.store import DeepStore
 from gmaps_scraper.logging_setup import setup_logging
 from gmaps_scraper.progress import WEB_LABELS
 from gmaps_scraper.settings import get_setting, is_configured
 from gmaps_scraper.storage.database import LeadDatabase, leads_to_bytes
+from gmaps_scraper.zone import normalize_categories
 
 log = logging.getLogger("gmaps_scraper.api")
 
+PREVIEW_MAX_POINTS = 2000  # suficientes para dibujar; el total va aparte
 PROBLEM_RE = re.compile(r"\b(WARNING|ERROR|CRITICAL)\b")
 LOG_LINE_START_RE = re.compile(r"^\d{2}:\d{2}:\d{2}|^\d{4}-\d{2}-\d{2}")
 MEDIA_TYPES = {
@@ -102,12 +109,15 @@ def create_app(
     configure_logging: bool = True,
     stop_grace_s: float = 30.0,
     poll_s: float = 0.4,
-    deep_engine_factory: Callable[[DeepStore], DeepAnalysis] = DeepAnalysis,
+    deep_engine_factory: Callable[..., DeepAnalysis] = DeepAnalysis,
 ) -> FastAPI:
     db_path, log_dir, frontend_dir = Path(db_path), Path(log_dir), Path(frontend_dir)
     runner = SearchRunner(db_path, Path(runs_dir), command_builder, stop_grace_s=stop_grace_s, poll_s=poll_s)
     deep_store = DeepStore(db_path.parent / DEEP_DB_PATH.name)  # junto a leads.db
-    deep_runner = DeepRunner(deep_store, deep_engine_factory(deep_store))
+    # el análisis del sector releva sus negocios con el mismo buscador, en una base aparte (junto a leads.db)
+    deep_engine = deep_engine_factory(deep_store, sector_db=db_path.parent / "sector.db", runs_dir=Path(runs_dir),
+                                      command_builder=command_builder)
+    deep_runner = DeepRunner(deep_store, deep_engine)
 
     def open_db() -> LeadDatabase:
         return LeadDatabase(db_path)
@@ -151,7 +161,7 @@ def create_app(
         return SearchOut(
             id=run["id"], status=status, started_at=run["started_at"], finished_at=finished_at,
             categories=run["categories"], zone=run["zone"], params=run["params"],
-            results_count=run["results_count"],
+            results_count=run["results_count"], no_web_count=run.get("no_web_count") or 0,
         )
 
     # ------------------------------------------------------------------ general
@@ -196,8 +206,33 @@ def create_app(
             info = db.get_run(run.run_id)
         return {"active": runner.snapshot(run), "search": search_out(info) if info else None}
 
+    @app.post("/api/zone/preview", tags=["búsquedas"])
+    def zone_preview(body: ZonePreviewIn) -> dict:
+        """La zona que va a recorrer una búsqueda, para dibujarla antes de lanzarla: forma, puntos de
+        búsqueda (la misma grilla que usa el scraper) y cuántas búsquedas de Maps implica."""
+        zone = body.zone
+        if zone.mode == "text":
+            raise HTTPException(422, "La vista previa necesita una coordenada o un rectángulo")
+        center, bbox = zone.center, zone.effective_bbox
+        points = (grid_from_bbox(*bbox, step_km=body.step_km) if bbox
+                  else grid_from_center(center.lat, center.lon, zone.radius_km, body.step_km))
+        categories = normalize_categories(body.categories)
+        return {
+            "center": [center.lat, center.lon] if center else None,
+            "shape": "square" if zone.is_square else "circle" if center else "bbox",
+            "radius_km": zone.radius_km if center and not zone.is_square else None,
+            "bbox": list(bbox) if bbox else None,
+            "points": [[p.lat, p.lon] for p in points[:PREVIEW_MAX_POINTS]],
+            "points_total": len(points),
+            "categories": len(categories),
+            "searches": len(points) * len(categories),
+            "label": SearchIn(categories=body.categories, zone=zone, step_km=body.step_km).zone_label(),
+        }
+
     @app.post("/api/searches", response_model=SearchOut, status_code=201, tags=["búsquedas"])
     async def start_search(body: SearchIn) -> SearchOut:
+        if deep_runner.discovering:
+            raise HTTPException(409, "El análisis del sector está relevando negocios en Maps (el buscador corre de a uno). Esperá a que termine o detenelo.")
         if runner.active is not None:
             raise HTTPException(409, f"Ya hay una búsqueda en curso (#{runner.active.run_id}). Detenela o esperá a que termine.")
         with open_db() as db:
@@ -345,7 +380,7 @@ def create_app(
             "analysis": analyze_sector(data, high_complaint=high_complaint, min_reviews=min_reviews),
         }
 
-    register_deep_routes(app, open_db, deep_runner)
+    register_deep_routes(app, deep_runner, scraper_busy=lambda: runner.active is not None)
 
     # ------------------------------------------------------------------ prospectos
 
@@ -358,6 +393,22 @@ def create_app(
     ) -> list[dict]:
         with open_db() as db:
             return db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category, limit=limit)
+
+    @app.patch("/api/prospects/{lead_id}", response_model=LeadOut, tags=["prospectos"])
+    def update_prospect(lead_id: str, body: ProspectUpdateIn) -> dict:
+        """Mueve el prospecto de columna en el tablero y/o cambia su nota."""
+        with open_db() as db:
+            if not db.update_prospect(lead_id, status=body.status, note=body.note):
+                raise HTTPException(404, "Ese negocio no está en Mis prospectos")
+            return db.get_prospect(lead_id)
+
+    @app.get("/api/prospects/{lead_id}/events", response_model=list[ProspectEventOut], tags=["prospectos"])
+    def prospect_events(lead_id: str) -> list[dict]:
+        """Historial del prospecto: cuándo se guardó y cada cambio de estado."""
+        with open_db() as db:
+            if db.get_prospect(lead_id) is None:
+                raise HTTPException(404, "Ese negocio no está en Mis prospectos")
+            return db.prospect_events(lead_id)
 
     @app.post("/api/prospects/remove", response_model=RemovedOut, tags=["prospectos"])
     def remove_prospects(body: IdsIn) -> RemovedOut:

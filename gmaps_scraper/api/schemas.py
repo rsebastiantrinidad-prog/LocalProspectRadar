@@ -130,6 +130,12 @@ class SearchIn(BaseModel):
         return args
 
 
+class ZonePreviewIn(BaseModel):
+    zone: ZoneIn
+    step_km: float = Field(GRID_STEP_KM, ge=0.3, le=5)
+    categories: list[str] = Field(default_factory=list, description="Vacío = la lista de rubros comunes.")
+
+
 class SearchOut(BaseModel):
     id: int
     status: Literal["running", "done", "stopped", "error"]
@@ -139,6 +145,7 @@ class SearchOut(BaseModel):
     zone: str
     params: dict
     results_count: int = 0
+    no_web_count: int = Field(0, description="Resultados sin sitio propio: sin web, solo redes o agregador.")
 
 
 class TopicOut(BaseModel):
@@ -185,6 +192,23 @@ class LeadOut(BaseModel):
     distance_km: Optional[float] = None
     saved: Optional[bool] = Field(None, description="Solo en resultados: ya está en Mis prospectos.")
     reputation: Optional[ReputationOut] = None
+    status: Optional[str] = Field(None, description="Solo en Mis prospectos: columna del tablero.")
+    note: Optional[str] = None
+    status_updated_at: Optional[str] = Field(None, description="Desde cuándo está en esa columna.")
+
+
+ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rechazado", "freezado"]
+
+
+class ProspectUpdateIn(BaseModel):
+    status: Optional[ProspectStatus] = None
+    note: Optional[str] = Field(None, max_length=4000, description="Nota libre; texto vacío la borra.")
+
+
+class ProspectEventOut(BaseModel):
+    status: str
+    detail: Optional[str] = None
+    at: str
 
 
 class IdsIn(BaseModel):

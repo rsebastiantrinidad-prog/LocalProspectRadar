@@ -61,6 +61,13 @@ def test_report_separates_sector_wide_problems_from_concentrated_ones():
     assert a["with_problems"] == 5 and a["top_problems"][0] == "cobro sorpresa" and a["negative_ratio"] == 0.5
 
 
+def test_ties_are_ordered_the_same_way_regardless_of_input_order():
+    reviews, problems = sample()
+    first = [p["problem"] for p in build_report("x", BUSINESSES, reviews, problems, now=NOW)["problems"]]
+    again = [p["problem"] for p in build_report("x", BUSINESSES, reviews, list(reversed(problems)), now=NOW)["problems"]]
+    assert first == again
+
+
 def test_quotes_come_from_different_businesses_first():
     _, problems = sample()
     cobro = [p for p in problems if p["group"] == "cobro sorpresa"]

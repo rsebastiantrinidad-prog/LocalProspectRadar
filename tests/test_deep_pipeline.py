@@ -126,3 +126,70 @@ def test_no_personal_data_of_reviewers_is_stored(store, tmp_path):
     conn.close()
     assert "NO GUARDAR" not in dump and "reviewerNumberOfReviews" not in dump and "isLocalGuide" not in dump
     assert "ajena" not in dump, "las reseñas que no son de los negocios pedidos se descartan"
+
+
+# --------------------------------------------------------------------------- análisis independiente del sector
+
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from gmaps_scraper.deep.pipeline import SectorRequest, estimate_sector  # noqa: E402
+
+FAKE_SCRAPER = Path(__file__).parent / "fake_scraper.py"
+
+
+def fake_builder(n=4):
+    def build(args, run_id, stop_file, db_path):
+        return [sys.executable, str(FAKE_SCRAPER), "--db", str(db_path), "--run-id", str(run_id),
+                "--stop-file", str(stop_file), "--n", str(n), "--delay", "0"]
+    return build
+
+
+def sector_engine(store, tmp_path, n=4):
+    apify, groq = FakeApify(), FakeGroq()
+    deep = DeepAnalysis(store, apify_factory=lambda: apify, chat_factory=lambda: groq, tpm=250_000,
+                        sector_db=tmp_path / "sector.db", runs_dir=tmp_path / "runs", command_builder=fake_builder(n))
+    return deep, apify
+
+
+def test_estimate_gives_upper_bounds_before_discovering(store):
+    request = SectorRequest("veterinarias", -31.42, -64.18, radius_km=3, discover_limit=60,
+                            params=DeepParams(max_businesses=25, reviews_per_business=30))
+    est = estimate_sector(request)
+    assert est["max_reviews"] == 750 and est["max_cost_usd"] == pytest.approx(750 * 0.0006 + 4 * 0.00005, abs=1e-4)
+    assert est["suggested_max_cost_usd"] >= est["max_cost_usd"] and est["search_points"] > 1
+    assert est["minutes"]["total"] == pytest.approx(est["minutes"]["discover"] + est["minutes"]["analysis"], abs=0.11)
+
+
+def test_sector_analysis_discovers_its_own_businesses_and_reports(store, tmp_path):
+    deep, apify = sector_engine(store, tmp_path)
+    run_id = store.create_run({"sector": "peluquerias"})
+    request = SectorRequest("peluquerias", -31.42, -64.18, radius_km=2, discover_limit=4,
+                            params=DeepParams(max_businesses=3, reviews_per_business=8))
+    report = deep.run_sector(run_id, request, max_cost_usd=1)
+    assert report["discovery"]["found"] == 4 and report["discovery"]["analyzed"] == 3
+    assert report["discovery"]["skipped"] == {"fuera de la lista corta": 1}
+    assert report["problems"] and report["coverage"]["businesses"] == 3
+    assert len(store.get_run(run_id)["params"]["lead_ids"]) == 3, "la corrida guarda qué negocios analizó"
+    assert store.get_run(run_id)["progress"]["discover"]["found"] == 4
+    assert not deep.discovering
+    # los negocios relevados quedan en su propia base, no en la de búsquedas
+    assert (tmp_path / "sector.db").exists() and not (tmp_path / "leads.db").exists()
+
+
+def test_budget_leaves_out_the_least_complained_businesses(store, tmp_path):
+    deep, apify = sector_engine(store, tmp_path)
+    request = SectorRequest("peluquerias", -31.42, -64.18, discover_limit=4,
+                            params=DeepParams(max_businesses=4, reviews_per_business=10))
+    run_id = store.create_run({})
+    report = deep.run_sector(run_id, request, max_cost_usd=0.013)  # alcanza para 2 negocios de 10 reseñas
+    assert report["discovery"]["analyzed"] == 2 and report["discovery"]["left_out_for_budget"] == 2
+    assert sum(len(i["startUrls"]) * i["maxReviews"] for i in apify.inputs) == 20
+    # lo ya comprado no se vuelve a pagar: esos 2 negocios entran aunque el gasto máximo sea mínimo
+    again = deep.run_sector(store.create_run({}), request, max_cost_usd=0.001)
+    assert again["discovery"]["analyzed"] == 2 and again["run"]["cost_usd"] == 0
+
+    fresh = DeepStore(tmp_path / "otra.db")
+    other, _ = sector_engine(fresh, tmp_path)
+    with pytest.raises(DeepError, match="no alcanza"):
+        other.run_sector(fresh.create_run({}), request, max_cost_usd=0.001)

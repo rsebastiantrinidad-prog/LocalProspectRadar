@@ -1,7 +1,9 @@
-"""Análisis profundo del sector: de una lista de negocios a un informe de problemas con citas.
+"""Análisis profundo del sector: de un rubro y una zona a un informe de problemas con citas.
 
-1. Plan (gratis): lista corta de negocios con más reseñas negativas según su histograma, cuántas reseñas
-   hay que comprar a Apify (las ya guardadas no se vuelven a pagar), costo y tiempo estimados.
+0. Relevamiento (gratis): el buscador de Maps junta negocios del rubro en la zona, con su histograma de
+   estrellas, en una base aparte (no se mezcla con las búsquedas de prospectos).
+1. Plan: lista corta de negocios con más reseñas negativas según su histograma, cuántas reseñas hay que
+   comprar a Apify (las ya guardadas no se vuelven a pagar) y costo, ajustado al gasto máximo confirmado.
 2. Descarga: Apify, con el tope de gasto que confirmó el usuario. Cada corrida se guarda apenas termina.
 3. Clasificación: solo las reseñas que todavía no se analizaron con esta versión del prompt. Cada lote se
    guarda apenas termina: detener o una caída no pierde lo ya hecho.
@@ -11,16 +13,22 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import Callable, Optional
 
+from gmaps_scraper.config import DEEP_DB_PATH, RUNS_DIR
 from gmaps_scraper.deep.aggregate import build_report
 from gmaps_scraper.deep.classifier import Classifier, ReviewJob, TokenLimiter
-from gmaps_scraper.deep.fetch import FetchStats, FetchTarget, estimate_cost, fetch_reviews, place_ids, plan_runs
+from gmaps_scraper.deep.discover import discover, estimate_minutes, search_points
+from gmaps_scraper.deep.fetch import (
+    PLACES_PER_RUN, FetchStats, FetchTarget, estimate_cost, fetch_reviews, place_ids, plan_runs,
+)
 from gmaps_scraper.deep.merge import LabelMerger, apply_groups
 from gmaps_scraper.deep.store import DeepStore
 from gmaps_scraper.deep.taxonomy import PROMPT_VERSION
 from gmaps_scraper.llm.client import ChatClient, LLMError, groq_client
+from gmaps_scraper.proc import CommandBuilder, default_command
 from gmaps_scraper.providers.apify import ApifyClient, apify_client
 
 log = logging.getLogger(__name__)
@@ -42,6 +50,38 @@ class DeepParams:
     reviews_per_business: int = 30   # tope de reseñas negativas por negocio
     max_stars: int = 3               # qué cuenta como negativa (1 a 3★)
     min_negatives: int = 3           # negocios con menos negativas no aportan al análisis
+
+
+@dataclass
+class SectorRequest:
+    """Qué analizar: un rubro alrededor de un punto, y cuántos casos."""
+    category: str
+    lat: float
+    lon: float
+    radius_km: float = 3.0
+    discover_limit: int = 60         # negocios a relevar en Maps (gratis)
+    params: DeepParams = field(default_factory=DeepParams)
+
+
+def estimate_sector(request: SectorRequest, tpm: int = DEFAULT_TPM) -> dict:
+    """Topes antes de empezar: como todavía no se sabe cuántas reseñas negativas tiene cada negocio, el
+    costo es el máximo posible (cada negocio con todas las reseñas pedidas). El real casi siempre es menor."""
+    p = request.params
+    max_reviews = p.max_businesses * p.reviews_per_business
+    runs = math.ceil(p.max_businesses / PLACES_PER_RUN)
+    points = search_points(request.lat, request.lon, request.radius_km)
+    tokens = math.ceil(max_reviews * TEXT_SHARE) * TOKENS_PER_REVIEW
+    discovery = estimate_minutes(points, request.discover_limit)
+    analysis = round(runs * FETCH_MINUTES_PER_RUN / 3 + tokens / (tpm * 0.9), 1)
+    max_cost = estimate_cost(max_reviews, runs)
+    return {
+        "search_points": points,
+        "max_reviews": max_reviews,
+        "max_cost_usd": max_cost,
+        "suggested_max_cost_usd": math.ceil(max_cost * 100) / 100,
+        "minutes": {"discover": discovery, "analysis": analysis, "total": round(discovery + analysis, 1)},
+        "groq_tpm": tpm,
+    }
 
 
 def sector_key(sector: str) -> str:
@@ -118,13 +158,72 @@ class DeepAnalysis:
         chat_factory: Callable[[], ChatClient] = groq_client,
         workers: int = 3,
         tpm: int = DEFAULT_TPM,
+        sector_db: Path = DEEP_DB_PATH.parent / "sector.db",
+        runs_dir: Path = RUNS_DIR,
+        command_builder: CommandBuilder = default_command,
     ) -> None:
         self.store = store
         self.apify_factory, self.chat_factory = apify_factory, chat_factory
         self.workers, self.tpm = workers, tpm
+        self.sector_db, self.runs_dir, self.command_builder = Path(sector_db), Path(runs_dir), command_builder
+        self.discovering = False  # el buscador de Maps está corriendo (uno por vez en toda la app)
 
     def plan(self, rows: list[dict], sector: str, params: DeepParams) -> dict:
         return plan_deep(rows, sector, params, self.store, self.tpm)
+
+    def fit_plan(self, rows: list[dict], sector: str, params: DeepParams, max_cost_usd: float) -> dict:
+        """El plan más grande que entra en el gasto máximo: si no alcanza, se dejan afuera los negocios con
+        menos reseñas negativas."""
+        plan = self.plan(rows, sector, params)
+        wanted = len(plan["businesses"])
+        while plan["apify_cost_usd"] > max_cost_usd and len(plan["businesses"]) > 1:
+            params = replace(params, max_businesses=len(plan["businesses"]) - 1)
+            plan = self.plan(rows, sector, params)
+        if plan["apify_cost_usd"] > max_cost_usd:
+            raise DeepError(f"El gasto máximo (USD {max_cost_usd}) no alcanza ni para las reseñas de un negocio")
+        plan["left_out_for_budget"] = wanted - len(plan["businesses"])
+        return plan
+
+    def run_sector(
+        self,
+        run_id: int,
+        request: SectorRequest,
+        max_cost_usd: float,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> dict:
+        """Relevamiento + análisis completo. Devuelve el informe (parcial si se detuvo)."""
+        progress: dict = {"stage": "discover"}
+
+        def save(**parts) -> None:
+            progress.update(parts)
+            self.store.update_run(run_id, progress=progress)
+
+        save(discover={"found": 0, "limit": request.discover_limit, "search": {"current": 0, "total": 0}})
+        self.discovering = True
+        try:
+            found = discover(
+                self.sector_db, self.runs_dir, request.category, request.lat, request.lon, request.radius_km,
+                request.discover_limit, command_builder=self.command_builder, should_stop=should_stop,
+                on_progress=lambda p: save(discover=p),
+            )
+        finally:
+            self.discovering = False
+        plan = self.fit_plan(found.rows, request.category, request.params, max_cost_usd)
+        run = self.store.get_run(run_id) or {}
+        self.store.update_run(run_id, params={**(run.get("params") or {}),
+                                              "lead_ids": [b["lead_id"] for b in plan["businesses"]]})
+        report = self.run(run_id, plan, max_cost_usd, should_stop, progress=progress)
+        reasons: dict[str, int] = {}
+        for s in plan["skipped"]:
+            reasons[s["reason"]] = reasons.get(s["reason"], 0) + 1
+        report["discovery"] = {
+            "found": len(found.rows),
+            "with_reputation": sum(1 for r in found.rows if (r.get("reputation") or {}).get("total")),
+            "analyzed": len(plan["businesses"]),
+            "left_out_for_budget": plan["left_out_for_budget"],
+            "skipped": reasons,
+        }
+        return report
 
     def run(
         self,
@@ -132,12 +231,14 @@ class DeepAnalysis:
         plan: dict,
         max_cost_usd: float,
         should_stop: Callable[[], bool] = lambda: False,
+        progress: Optional[dict] = None,
     ) -> dict:
         """Corre el plan y devuelve el informe (parcial si se detuvo). Guarda el progreso en la corrida."""
         store, sector = self.store, sector_key(plan["sector"])
         params = DeepParams(**plan["params"])
         lead_ids = [b["lead_id"] for b in plan["businesses"]]
-        progress: dict = {"stage": "fetch"}
+        progress = progress if progress is not None else {}
+        progress["stage"] = "fetch"
 
         def save(**parts) -> None:
             progress.update(parts)

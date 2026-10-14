@@ -3,11 +3,11 @@ import pytest
 from gmaps_scraper.api import deep as deep_api
 from gmaps_scraper.deep.pipeline import DeepAnalysis
 from tests.deep_fakes import FakeApify, FakeGroq
-from tests.test_api import make_client, start, wait_finished, wait_until  # noqa: F401  (make_client es un fixture)
+from tests.test_api import make_client, start, wait_until  # noqa: F401  (make_client es un fixture)
 
 
-def fake_engine(store):
-    return DeepAnalysis(store, apify_factory=FakeApify, chat_factory=FakeGroq, tpm=250_000)
+def fake_engine(store, **kwargs):
+    return DeepAnalysis(store, apify_factory=FakeApify, chat_factory=FakeGroq, tpm=250_000, **kwargs)
 
 
 @pytest.fixture
@@ -15,60 +15,69 @@ def configured(monkeypatch):
     monkeypatch.setattr(deep_api, "is_configured", lambda name: True)
 
 
-def searched(make_client, n=3):
-    client = make_client(n=n, deep_engine_factory=fake_engine)
-    run = start(client, categories=["peluquerias"])
-    wait_finished(client, run["id"])
-    return client, run["id"]
+BODY = {"category": " Peluquerías ", "coord": "-31.4201, -64.1888", "radius_km": 2, "discover_limit": 5,
+        "max_businesses": 3, "reviews_per_business": 10}
 
 
-def test_deep_analysis_end_to_end(make_client, configured):
-    client, search_id = searched(make_client)
-    body = {"run_ids": [search_id], "reviews_per_business": 10}
+def finished(client, run_id):
+    return wait_until(lambda: (x := client.get(f"/api/sector/deep/{run_id}").json())["status"] != "running" and x,
+                      what="fin del análisis del sector")
 
-    plan = client.post("/api/sector/deep/estimate", json=body).json()
-    assert plan["sector"] == "peluquerias" and len(plan["businesses"]) == 3
-    assert plan["reviews_to_fetch"] == 30 and plan["apify_cost_usd"] > 0 and plan["integrations"] == {"apify": True, "groq": True}
 
-    too_low = client.post("/api/sector/deep", json={**body, "max_cost_usd": 0.001})
-    assert too_low.status_code == 409 and "volvé a estimar" in too_low.json()["detail"]
+def test_sector_analysis_is_independent_from_searches(make_client, configured):
+    client = make_client(n=3, deep_engine_factory=fake_engine)
 
-    r = client.post("/api/sector/deep", json={**body, "max_cost_usd": plan["suggested_max_cost_usd"]})
+    est = client.post("/api/sector/deep/estimate", json=BODY).json()
+    assert est["max_reviews"] == 30 and est["max_cost_usd"] > 0 and est["integrations"] == {"apify": True, "groq": True}
+    assert est["minutes"]["discover"] > 0 and est["busy"] == {"search": False, "deep": None}
+
+    r = client.post("/api/sector/deep", json={**BODY, "max_cost_usd": est["suggested_max_cost_usd"]})
     assert r.status_code == 202, r.text
-    run_id = r.json()["id"]
-    run = wait_until(lambda: (x := client.get(f"/api/sector/deep/{run_id}").json())["status"] != "running" and x,
-                     what="fin del análisis profundo")
+    run = finished(client, r.json()["id"])
     assert run["status"] == "done", run.get("error")
-    assert run["progress"]["stage"] == "done" and run["cost_usd"] > 0
-    assert run["params"]["lead_ids"] and run["params"]["max_cost_usd"] == plan["suggested_max_cost_usd"]
+    assert run["params"]["sector"] == "peluquerías" and len(run["params"]["lead_ids"]) == 3
+    assert run["progress"]["discover"]["found"] == 3 and run["progress"]["stage"] == "done"
     report = run["report"]
-    top = report["problems"][0]
-    assert top["problem"] == "espera larga con turno" and top["businesses"] == 3 and top["scope"] == "sector"
+    assert report["discovery"]["found"] == 3 and report["discovery"]["analyzed"] == 3
+    top = next(p for p in report["problems"] if p["problem"] == "espera larga con turno")
+    assert top["businesses"] == 3 and top["scope"] == "sector"
 
-    detail = client.get(f"/api/sector/deep/{run_id}/problem", params={"theme": "espera", "problem": top["problem"]}).json()
-    assert len(detail["quotes"]) == top["reviews"] and all(q["text"] for q in detail["quotes"])
-    assert client.get(f"/api/sector/deep/{run_id}/problem", params={"theme": "espera", "problem": "nada"}).status_code == 404
+    detail = client.get(f"/api/sector/deep/{run['id']}/problem", params={"theme": "espera", "problem": top["problem"]}).json()
+    assert len(detail["quotes"]) == top["reviews"]
+    assert client.post(f"/api/sector/deep/{run['id']}/stop").status_code == 409, "ya terminó"
 
-    assert client.post(f"/api/sector/deep/{run_id}/stop").status_code == 409, "ya terminó"
-    assert [x["id"] for x in client.get("/api/sector/deep").json()] == [run_id]
+    # nada quedó en el historial de búsquedas ni en Mis prospectos
+    assert client.get("/api/searches").json() == [] and client.get("/api/prospects").json() == []
+
+
+def test_sector_input_is_validated(make_client, configured):
+    client = make_client(deep_engine_factory=fake_engine)
+    bad = client.post("/api/sector/deep/estimate", json={**BODY, "coord": "hola"})
+    assert bad.status_code == 422 and "No se reconoce la coordenada" in bad.text
+    assert client.post("/api/sector/deep/estimate", json={**BODY, "category": ""}).status_code == 422
+    assert client.post("/api/sector/deep", json=BODY).status_code == 422, "falta el gasto máximo"
     assert client.get("/api/sector/deep/999").status_code == 404
 
-    again = client.post("/api/sector/deep/estimate", json=body).json()
-    assert again["reviews_to_fetch"] == 0 and again["apify_cost_usd"] == 0, "lo ya comprado no se vuelve a pagar"
 
-
-def test_deep_analysis_requires_keys(make_client, monkeypatch):
-    monkeypatch.setattr(deep_api, "is_configured", lambda name: False)
-    client, search_id = searched(make_client)
-    r = client.post("/api/sector/deep", json={"run_ids": [search_id], "max_cost_usd": 1})
+def test_sector_analysis_requires_keys(make_client, monkeypatch):
+    monkeypatch.setattr(deep_api, "is_configured", lambda name: name == "GROQ_API_KEY")
+    client = make_client(deep_engine_factory=fake_engine)
+    r = client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1})
     assert r.status_code == 503 and "APIFY_TOKEN" in r.json()["detail"]
 
 
-def test_deep_estimate_validates_input(make_client, configured):
-    client, search_id = searched(make_client)
-    assert client.post("/api/sector/deep/estimate", json={"run_ids": []}).status_code == 422
-    assert client.post("/api/sector/deep/estimate", json={"run_ids": [999]}).status_code == 404
-    other = client.post("/api/sector/deep/estimate", json={"run_ids": [search_id], "category": "dentistas"}).json()
-    assert other["businesses"] == [] and other["sector"] == "dentistas"
-    r = client.post("/api/sector/deep", json={"run_ids": [search_id], "category": "dentistas", "max_cost_usd": 1})
-    assert r.status_code == 422
+def test_maps_scraper_runs_one_at_a_time(make_client, configured):
+    client = make_client(n=40, delay=0.1, deep_engine_factory=fake_engine)  # buscador lento: ~4 s
+    search = start(client, categories=["peluquerias"])
+    busy = client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1})
+    assert busy.status_code == 409 and "búsqueda de negocios en curso" in busy.json()["detail"]
+    assert client.post("/api/sector/deep/estimate", json=BODY).json()["busy"]["search"] is True
+    client.post(f"/api/searches/{search['id']}/stop")
+    wait_until(lambda: client.get(f"/api/searches/{search['id']}").json()["status"] != "running", what="fin de la búsqueda")
+
+    deep = client.post("/api/sector/deep", json={**BODY, "discover_limit": 40, "max_cost_usd": 1}).json()
+    blocked = client.post("/api/searches", json={"zone": {"mode": "text", "location": "Córdoba"}})
+    assert blocked.status_code == 409 and "análisis del sector" in blocked.json()["detail"]
+    assert client.post(f"/api/sector/deep/{deep['id']}/stop").status_code == 202
+    stopped = finished(client, deep["id"])
+    assert stopped["status"] == "stopped" and stopped["report"]["run"]["stopped"] is True

@@ -1,7 +1,8 @@
-"""Análisis profundo del sector por API: estimar, confirmar el costo, seguir el progreso y leer el informe.
+"""Análisis profundo del sector por API: estimar, confirmar el gasto, seguir el progreso y leer el informe.
 
-Corre un análisis por vez en un hilo propio (el cupo de tokens de Groq es uno solo: dos análisis en
-paralelo no terminarían antes). El progreso queda en la base: el front lo consulta con GET.
+Es independiente de "Buscar negocios": se pide un rubro y una zona, y el análisis releva sus propios
+negocios en Maps. Corre un análisis por vez en un hilo propio (el cupo de tokens de Groq es uno solo).
+El progreso queda en la base: el front lo consulta con GET.
 """
 from __future__ import annotations
 
@@ -10,11 +11,12 @@ import threading
 from typing import Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from gmaps_scraper.core.grid import parse_coordinate
 from gmaps_scraper.deep.aggregate import problem_detail
 from gmaps_scraper.deep.merge import apply_groups
-from gmaps_scraper.deep.pipeline import DeepAnalysis, DeepParams, sector_key
+from gmaps_scraper.deep.pipeline import DeepAnalysis, DeepParams, SectorRequest, estimate_sector, sector_key
 from gmaps_scraper.deep.store import DeepStore
 from gmaps_scraper.deep.taxonomy import PROMPT_VERSION
 from gmaps_scraper.settings import is_configured
@@ -24,23 +26,39 @@ log = logging.getLogger(__name__)
 
 
 class DeepIn(BaseModel):
-    run_ids: list[int] = Field(..., min_length=1, description="Búsquedas de donde salen los negocios (se unen sin repetir).")
-    category: Optional[str] = Field(None, description="Rubro a analizar. Obligatorio si las búsquedas tienen varios.")
-    max_businesses: int = Field(20, ge=1, le=100)
+    category: str = Field(..., min_length=2, max_length=80, description="Rubro a analizar (uno).")
+    coord: str = Field(..., description="Centro de la zona, pegado desde Google Maps.")
+    radius_km: float = Field(3.0, ge=0.5, le=30)
+    discover_limit: int = Field(60, ge=5, le=300, description="Negocios a relevar en Maps (gratis).")
+    max_businesses: int = Field(25, ge=1, le=100, description="De esos, los más quejados que se analizan.")
     reviews_per_business: int = Field(30, ge=5, le=200, description="Tope de reseñas negativas por negocio.")
     max_stars: int = Field(3, ge=1, le=3, description="Qué cuenta como reseña negativa: de 1 a este número de estrellas.")
     min_negatives: int = Field(3, ge=1)
 
-    def params(self) -> DeepParams:
-        return DeepParams(self.max_businesses, self.reviews_per_business, self.max_stars, self.min_negatives)
+    @field_validator("category")
+    @classmethod
+    def _category(cls, v: str) -> str:
+        return " ".join(v.lower().split())
+
+    @field_validator("coord")
+    @classmethod
+    def _coord(cls, v: str) -> str:
+        parse_coordinate(v)  # mensaje claro si no se reconoce
+        return v
+
+    def request(self) -> SectorRequest:
+        c = parse_coordinate(self.coord)
+        return SectorRequest(self.category, c.lat, c.lon, self.radius_km, self.discover_limit,
+                             DeepParams(self.max_businesses, self.reviews_per_business, self.max_stars, self.min_negatives))
 
 
 class DeepStartIn(DeepIn):
-    max_cost_usd: float = Field(..., ge=0, le=50, description="Gasto máximo en Apify que confirmó el usuario.")
+    max_cost_usd: float = Field(..., gt=0, le=50, description="Gasto máximo en Apify que confirmó el usuario.")
 
 
 def load_sector_rows(db: LeadDatabase, run_ids: list[int], category: Optional[str]) -> tuple[list[dict], list[dict]]:
-    """Negocios de varias búsquedas (cada uno una vez), opcionalmente de un rubro. Devuelve (búsquedas, filas)."""
+    """Negocios de varias búsquedas (cada uno una vez), opcionalmente de un rubro. Devuelve (búsquedas, filas).
+    Lo usa el análisis básico del sector."""
     rows: dict[str, dict] = {}
     runs = []
     for run_id in dict.fromkeys(run_ids):
@@ -68,31 +86,36 @@ class DeepRunner:
     def busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self, plan: dict, max_cost_usd: float, extra: dict) -> int:
+    @property
+    def discovering(self) -> bool:
+        """El análisis está usando el buscador de Maps (no puede correr a la vez que una búsqueda)."""
+        return self.busy and self.engine.discovering
+
+    def start(self, request: SectorRequest, max_cost_usd: float, params: dict) -> int:
         with self._lock:
             if self.busy:
-                raise HTTPException(409, f"Ya hay un análisis profundo en curso (#{self.active_id})")
-            run_id = self.store.create_run({**extra, "sector": plan["sector"], "max_cost_usd": max_cost_usd,
-                                            "lead_ids": [b["lead_id"] for b in plan["businesses"]],
-                                            "estimate": {k: plan[k] for k in ("apify_cost_usd", "reviews_to_fetch",
-                                                                               "reviews_to_classify", "minutes")}})
+                raise HTTPException(409, f"Ya hay un análisis del sector en curso (#{self.active_id})")
+            run_id = self.store.create_run({**params, "sector": request.category, "max_cost_usd": max_cost_usd,
+                                            "lat": request.lat, "lon": request.lon, "lead_ids": []})
             self._stop.clear()
             self.active_id = run_id
-            self._thread = threading.Thread(target=self._work, args=(run_id, plan, max_cost_usd), daemon=True,
+            self.engine.discovering = True  # desde ya: no se puede lanzar una búsqueda en el medio
+            self._thread = threading.Thread(target=self._work, args=(run_id, request, max_cost_usd), daemon=True,
                                             name=f"deep-{run_id}")
             self._thread.start()
             return run_id
 
-    def _work(self, run_id: int, plan: dict, max_cost_usd: float) -> None:
+    def _work(self, run_id: int, request: SectorRequest, max_cost_usd: float) -> None:
         try:
-            report = self.engine.run(run_id, plan, max_cost_usd, should_stop=self._stop.is_set)
+            report = self.engine.run_sector(run_id, request, max_cost_usd, should_stop=self._stop.is_set)
             run = self.store.get_run(run_id) or {}
             progress = {**(run.get("progress") or {}), "stage": "done"}
             self.store.finish_run(run_id, "stopped" if self._stop.is_set() else "done", report=report, progress=progress)
         except Exception as exc:  # noqa: BLE001 - cualquier falla queda registrada en la corrida
-            log.exception("Análisis profundo #%d falló", run_id)
+            log.exception("Análisis del sector #%d falló", run_id)
             self.store.finish_run(run_id, "error", error=str(exc))
         finally:
+            self.engine.discovering = False
             self.active_id = None
 
     def stop(self, run_id: int) -> bool:
@@ -107,19 +130,11 @@ class DeepRunner:
             self._thread.join(wait_s)
 
 
-def register_deep_routes(app: FastAPI, open_db: Callable[[], LeadDatabase], runner: DeepRunner) -> None:
+def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callable[[], bool]) -> None:
     store, engine = runner.store, runner.engine
 
-    def plan_for(body: DeepIn) -> dict:
-        with open_db() as db:
-            _, rows = load_sector_rows(db, body.run_ids, body.category)
-        categories = sorted({r["query_category"] for r in rows})
-        sector = body.category or (categories[0] if len(categories) == 1 else None)
-        if not sector:
-            raise HTTPException(422, f"Las búsquedas tienen varios rubros ({', '.join(categories) or 'ninguno'}): elegí uno")
-        plan = engine.plan(rows, sector, body.params())
-        plan["integrations"] = {"apify": is_configured("APIFY_TOKEN"), "groq": is_configured("GROQ_API_KEY")}
-        return plan
+    def integrations() -> dict:
+        return {"apify": is_configured("APIFY_TOKEN"), "groq": is_configured("GROQ_API_KEY")}
 
     def require(run_id: int) -> dict:
         run = store.get_run(run_id)
@@ -131,23 +146,19 @@ def register_deep_routes(app: FastAPI, open_db: Callable[[], LeadDatabase], runn
 
     @app.post("/api/sector/deep/estimate", tags=["sector"])
     def deep_estimate(body: DeepIn) -> dict:
-        """Lista corta, reseñas a comprar, costo y tiempo estimados. No gasta nada."""
-        return plan_for(body)
+        """Topes de costo y tiempo antes de empezar. No gasta nada."""
+        return {**estimate_sector(body.request(), engine.tpm), "integrations": integrations(),
+                "busy": {"search": scraper_busy(), "deep": runner.active_id}}
 
     @app.post("/api/sector/deep", status_code=202, tags=["sector"])
     def deep_start(body: DeepStartIn) -> dict:
-        """Inicia el análisis con el gasto máximo confirmado. Si el costo estimado ya no entra, pide reconfirmar."""
-        plan = plan_for(body)
-        if not plan["businesses"]:
-            raise HTTPException(422, "Ningún negocio tiene reseñas negativas suficientes para analizar")
-        if plan["needs_apify"] and not plan["integrations"]["apify"]:
-            raise HTTPException(503, "Falta configurar APIFY_TOKEN en .env")
-        if plan["needs_groq"] and not plan["integrations"]["groq"]:
-            raise HTTPException(503, "Falta configurar GROQ_API_KEY en .env")
-        if plan["apify_cost_usd"] > body.max_cost_usd:
-            raise HTTPException(409, f"El costo estimado (USD {plan['apify_cost_usd']}) supera el máximo confirmado "
-                                     f"(USD {body.max_cost_usd}): volvé a estimar y confirmar")
-        run_id = runner.start(plan, body.max_cost_usd, body.model_dump(exclude={"max_cost_usd"}))
+        """Releva los negocios del rubro en la zona y los analiza, sin pasarse del gasto máximo confirmado."""
+        missing = [name for name, ok in (("APIFY_TOKEN", integrations()["apify"]), ("GROQ_API_KEY", integrations()["groq"])) if not ok]
+        if missing:
+            raise HTTPException(503, f"Falta configurar {' y '.join(missing)} en .env")
+        if scraper_busy():
+            raise HTTPException(409, "Hay una búsqueda de negocios en curso: el buscador de Maps corre de a uno. Esperá a que termine o detenela.")
+        run_id = runner.start(body.request(), body.max_cost_usd, body.model_dump(exclude={"max_cost_usd"}))
         return require(run_id)
 
     @app.get("/api/sector/deep", tags=["sector"])
@@ -165,7 +176,7 @@ def register_deep_routes(app: FastAPI, open_db: Callable[[], LeadDatabase], runn
 
     @app.post("/api/sector/deep/{run_id}/stop", status_code=202, tags=["sector"])
     def deep_stop(run_id: int) -> dict:
-        """Detiene el análisis: lo ya descargado y clasificado queda guardado y se arma un informe parcial."""
+        """Detiene el análisis: lo ya relevado, descargado y clasificado queda guardado y se arma un informe parcial."""
         require(run_id)
         if not runner.stop(run_id):
             raise HTTPException(409, f"El análisis #{run_id} no está en curso")
@@ -176,7 +187,7 @@ def register_deep_routes(app: FastAPI, open_db: Callable[[], LeadDatabase], runn
         """Toda la evidencia de un problema del informe: cada cita con su negocio, estrellas y fecha."""
         run = require(run_id)
         sector = sector_key(run["params"]["sector"])
-        rows = apply_groups(store.problem_rows(PROMPT_VERSION, run["params"]["lead_ids"]), store.label_groups(sector))
+        rows = apply_groups(store.problem_rows(PROMPT_VERSION, run["params"].get("lead_ids") or []), store.label_groups(sector))
         quotes = problem_detail(rows, theme, problem)
         if not quotes:
             raise HTTPException(404, "Ese problema no aparece en este análisis")

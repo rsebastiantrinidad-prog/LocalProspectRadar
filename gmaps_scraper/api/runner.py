@@ -13,39 +13,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import subprocess
-import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
-from gmaps_scraper.config import BASE_DIR
+from gmaps_scraper.proc import CommandBuilder, default_command, kill_tree, spawn
 from gmaps_scraper.progress import RunProgress
 from gmaps_scraper.storage.database import LeadDatabase
 
 log = logging.getLogger("gmaps_scraper.api")
-
-# (args de la búsqueda, run_id, archivo de parada, ruta de la base) -> línea de comandos
-CommandBuilder = Callable[[list[str], int, Path, Path], list[str]]
 SNAPSHOT_ACTIVITY = 60
-
-
-def default_command(args: list[str], run_id: int, stop_file: Path, db_path: Path) -> list[str]:
-    return [
-        sys.executable, "-m", "gmaps_scraper.main", "scrape", *args,
-        "--run-id", str(run_id), "--stop-file", str(stop_file), "--db", str(db_path),
-    ]
-
-
-def _kill_tree(proc: subprocess.Popen) -> None:
-    """Corta el proceso y sus hijos (el driver de Playwright y Chromium)."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-    else:
-        proc.kill()
 
 
 def _now_hms() -> str:
@@ -121,18 +101,7 @@ class SearchRunner:
 
         cmd = self.command_builder(args, run_id, stop_file, self.db_path)
         log.info("Iniciando búsqueda #%d: %s", run_id, subprocess.list2cmdline(cmd))
-        out = open(log_path, "wb")
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=BASE_DIR,
-                stdout=out,
-                stderr=subprocess.STDOUT,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        finally:
-            out.close()  # el hijo conserva su propio handle
+        proc = spawn(cmd, log_path)
 
         run = ActiveRun(run_id=run_id, proc=proc, log_path=log_path, stop_file=stop_file, limit=limit)
         self._active = run
@@ -168,7 +137,7 @@ class SearchRunner:
         while run.proc.poll() is None and time.monotonic() < deadline:
             await asyncio.sleep(0.2)
         if run.proc.poll() is None:
-            _kill_tree(run.proc)
+            kill_tree(run.proc)
         if run.task is not None:
             try:
                 await asyncio.wait_for(run.task, timeout=15)
@@ -239,7 +208,7 @@ class SearchRunner:
                 if (run.stop_requested_at is not None and not run.force_killed
                         and time.monotonic() - run.stop_requested_at > self.stop_grace_s):
                     log.warning("La búsqueda #%d no cerró en %ds; se corta el proceso", run.run_id, self.stop_grace_s)
-                    _kill_tree(run.proc)
+                    kill_tree(run.proc)
                     run.force_killed = True
                 await asyncio.sleep(self.poll_s)
         except asyncio.CancelledError:

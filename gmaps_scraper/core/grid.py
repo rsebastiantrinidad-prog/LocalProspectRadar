@@ -79,6 +79,8 @@ def grid_from_bbox(
 _DECIMAL_PAIR_RE = re.compile(r"(-?\d{1,3}(?:[.,]\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:[.,]\d+)?)")
 _MAPS_PLACE_RE = re.compile(r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)")
 _MAPS_AT_RE = re.compile(r"@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)")
+# Signos menos tipográficos que aparecen al copiar coordenadas de páginas web o documentos.
+_MINUS_SIGNS = str.maketrans({"\u2212": "-", "\u2013": "-", "\u2014": "-", "\u2012": "-"})
 _DMS_RE = re.compile(
     r"(\d{1,3})\s*°\s*(\d{1,2})\s*['′]\s*(\d{1,2}(?:[.,]\d+)?)\s*(?:\"|″|'')?\s*([NSEWO])", re.IGNORECASE
 )
@@ -95,7 +97,7 @@ def parse_coordinate(text: str) -> GeoPoint:
     Acepta "-31.4201, -64.1888", "-31.4201 -64.1888", links de Maps (con !3d/!4d o @lat,lon)
     y grados/minutos/segundos: 31°25'12.4"S 64°11'19.7"W.
     """
-    raw = (text or "").strip()
+    raw = (text or "").strip().translate(_MINUS_SIGNS)
     if not raw:
         raise ValueError("Coordenada vacía")
 

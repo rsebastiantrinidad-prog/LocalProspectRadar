@@ -3,6 +3,8 @@
 - `search_runs` / `run_results`: lo que devolvió cada búsqueda. Es el historial de trabajo:
   no son prospectos hasta que el usuario elige guardarlos.
 - `leads`: "Mis prospectos", solo lo que el usuario seleccionó para trabajar.
+- `prospect_status` / `prospect_events`: el seguimiento de cada prospecto (estado del tablero, nota e
+  historial de cambios).
 """
 from __future__ import annotations
 
@@ -70,6 +72,22 @@ CREATE INDEX IF NOT EXISTS idx_run_results_run ON run_results (run_id);
 
 -- Reputación por negocio (mismo id que el lead): histograma, temas y reseñas visibles sin sesión.
 -- Va aparte para que sirva tanto a los resultados de una búsqueda como a Mis prospectos.
+-- Seguimiento de Mis prospectos. Un prospecto sin fila acá está "pendiente".
+CREATE TABLE IF NOT EXISTS prospect_status (
+    id         TEXT PRIMARY KEY,              -- mismo id que leads
+    status     TEXT NOT NULL,
+    note       TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prospect_events (
+    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    id     TEXT NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT,
+    at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prospect_events_id ON prospect_events (id);
+
 CREATE TABLE IF NOT EXISTS reputation (
     id         TEXT PRIMARY KEY,
     stars      TEXT NOT NULL,                 -- JSON: cantidad de reseñas por estrella (1 a 5)
@@ -80,6 +98,11 @@ CREATE TABLE IF NOT EXISTS reputation (
 """
 
 NO_WEBSITE_TYPES = (WebsiteType.NONE, WebsiteType.SOCIAL_MEDIA, WebsiteType.AGGREGATOR)
+# Columnas del tablero de Mis prospectos, en orden.
+PROSPECT_STATUSES = ("pendiente", "contactado", "propuesta", "cerrado", "rechazado", "freezado")
+# Resultados de una búsqueda sin sitio propio (sin web, solo redes o agregador): lo que se prospecta.
+_NO_WEB_COUNT = ("COALESCE(SUM(CASE WHEN rr.website_type IN ("
+                 + ", ".join(f"'{t.value}'" for t in NO_WEBSITE_TYPES) + ") THEN 1 ELSE 0 END), 0) AS no_web_count")
 
 
 def _now() -> str:
@@ -143,9 +166,11 @@ class LeadDatabase:
             )
 
     def delete_leads(self, ids: Iterable[str]) -> int:
-        ids = list(ids)
+        ids = [(i,) for i in ids]
         with self.conn:
-            cur = self.conn.executemany("DELETE FROM leads WHERE id = ?", [(i,) for i in ids])
+            cur = self.conn.executemany("DELETE FROM leads WHERE id = ?", ids)
+            self.conn.executemany("DELETE FROM prospect_status WHERE id = ?", ids)
+            self.conn.executemany("DELETE FROM prospect_events WHERE id = ?", ids)
         return cur.rowcount if cur.rowcount >= 0 else len(ids)
 
     def saved_ids(self) -> set[str]:
@@ -177,7 +202,58 @@ class LeadDatabase:
         if limit:
             sql += " LIMIT ?"
             params.append(limit)
-        return self._attach_reputation(_clean_rows(self.conn.execute(sql, params)))
+        return self._attach_status(self._attach_reputation(_clean_rows(self.conn.execute(sql, params))))
+
+    def get_prospect(self, lead_id: str) -> Optional[dict]:
+        rows = _clean_rows(self.conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)))
+        return self._attach_status(self._attach_reputation(rows))[0] if rows else None
+
+    # ------------------------------------------------------------------ Seguimiento de prospectos
+
+    def _attach_status(self, rows: list[dict]) -> list[dict]:
+        """Agrega `status`, `note` y `status_updated_at` a cada prospecto (sin fila = pendiente)."""
+        ids = [r["id"] for r in rows]
+        found: dict[str, sqlite3.Row] = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            found.update({r["id"]: r for r in self.conn.execute(
+                f"SELECT * FROM prospect_status WHERE id IN ({', '.join('?' for _ in chunk)})", chunk)})
+        for r in rows:
+            st = found.get(r["id"])
+            r["status"] = st["status"] if st else PROSPECT_STATUSES[0]
+            r["note"] = st["note"] if st else None
+            r["status_updated_at"] = st["updated_at"] if st else None
+        return rows
+
+    def update_prospect(self, lead_id: str, status: Optional[str] = None, note: Optional[str] = None) -> bool:
+        """Cambia el estado y/o la nota de un prospecto. Cada cambio de estado queda en el historial.
+        Devuelve False si el prospecto no existe."""
+        if status is not None and status not in PROSPECT_STATUSES:
+            raise ValueError(f"Estado desconocido: '{status}'")
+        if self.conn.execute("SELECT 1 FROM leads WHERE id = ?", (lead_id,)).fetchone() is None:
+            return False
+        current = self.conn.execute("SELECT status, note FROM prospect_status WHERE id = ?", (lead_id,)).fetchone()
+        old_status = current["status"] if current else PROSPECT_STATUSES[0]
+        new_status = status or old_status
+        new_note = note if note is not None else (current["note"] if current else None)
+        now = _now()
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO prospect_status (id, status, note, updated_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET status = excluded.status, note = excluded.note,
+                       updated_at = CASE WHEN prospect_status.status = excluded.status
+                                         THEN prospect_status.updated_at ELSE excluded.updated_at END""",
+                (lead_id, new_status, (new_note or "").strip() or None, now),
+            )
+            if new_status != old_status:
+                self.conn.execute("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)",
+                                  (lead_id, new_status, f"Antes: {old_status}", now))
+        return True
+
+    def prospect_events(self, lead_id: str) -> list[dict]:
+        """Historial del prospecto, del más nuevo al más viejo."""
+        return [dict(r) for r in self.conn.execute(
+            "SELECT status, detail, at FROM prospect_events WHERE id = ? ORDER BY seq DESC", (lead_id,))]
 
     def stats(self) -> dict:
         total, avg = self.conn.execute(
@@ -277,8 +353,9 @@ class LeadDatabase:
 
     def get_run(self, run_id: int) -> Optional[dict]:
         row = self.conn.execute(
-            """SELECT r.*, (SELECT COUNT(*) FROM run_results rr WHERE rr.run_id = r.id) AS results_count
-               FROM search_runs r WHERE r.id = ?""",
+            f"""SELECT r.*, COUNT(rr.id) AS results_count, {_NO_WEB_COUNT}
+               FROM search_runs r LEFT JOIN run_results rr ON rr.run_id = r.id
+               WHERE r.id = ? GROUP BY r.id""",
             (run_id,),
         ).fetchone()
         if row is None:
@@ -290,7 +367,7 @@ class LeadDatabase:
 
     def list_runs(self, limit: int = 100) -> list[dict]:
         rows = self.conn.execute(
-            """SELECT r.*, COUNT(rr.id) AS results_count
+            f"""SELECT r.*, COUNT(rr.id) AS results_count, {_NO_WEB_COUNT}
                FROM search_runs r LEFT JOIN run_results rr ON rr.run_id = r.id
                GROUP BY r.id ORDER BY r.id DESC LIMIT ?""",
             (limit,),
@@ -340,7 +417,12 @@ class LeadDatabase:
             [run_id, *ids],
         )
         data = [dict(r) for r in rows]
+        before = self.saved_ids()
         self._upsert_rows(data)
+        now = _now()
+        new = [(r["id"], PROSPECT_STATUSES[0], f"Guardado desde la búsqueda #{run_id}", now) for r in data if r["id"] not in before]
+        with self.conn:
+            self.conn.executemany("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)", new)
         return len(data)
 
     def delete_run(self, run_id: int) -> None:
@@ -353,7 +435,7 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
     """Escribe los leads como 'xlsx' o 'csv' en una ruta o en un buffer binario."""
     import pandas as pd
 
-    extra = [c for c in ("distance_km",) if rows and c in rows[0]]
+    extra = [c for c in ("distance_km", "status", "note") if rows and c in rows[0]]
     df = pd.DataFrame(rows, columns=list(COLUMNS) + extra)
     if rows and any(r.get("reputation") for r in rows):
         for stars in range(1, 6):

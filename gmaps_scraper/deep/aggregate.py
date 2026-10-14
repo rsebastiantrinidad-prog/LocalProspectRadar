@@ -122,7 +122,8 @@ def build_report(
             "variants": [label for label, _ in labels_by_group[(theme, group)].most_common() if label != group][:VARIANTS],
             "quotes": pick_quotes(rows),
         })
-    items.sort(key=lambda i: (i["businesses"], i["reviews"], i["severe"]), reverse=True)
+    # amplitud primero; los empates se ordenan siempre igual (el orden de guardado depende de los hilos)
+    items.sort(key=lambda i: (-i["businesses"], -i["reviews"], -i["severe"], -i["gravity_avg"], i["theme"], i["problem"]))
 
     themes = []
     for theme in sorted({p["theme"] for p in problems}):
