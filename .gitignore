@@ -16,9 +16,10 @@ logs/
 *.xlsx
 *.csv
 
-# Frontend (cuando se agregue)
+# Frontend
 node_modules/
 dist/
+*.tsbuildinfo
 
 # Sistema
 Thumbs.db

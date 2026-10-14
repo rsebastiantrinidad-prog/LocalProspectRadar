@@ -25,6 +25,24 @@ Doble click en `iniciar_ui.bat` (o `.venv\Scripts\python.exe -m streamlit run ap
 - **Mis prospectos**: solo lo que elegiste guardar. Filtros, exportación a Excel/CSV, mapa y opción de quitar prospectos (siguen disponibles en el historial).
 - **Logs**: visor de los archivos de log con filtro de errores/advertencias y descarga.
 
+## Frontend (React)
+
+Interfaz nueva, solo PC y en modo oscuro (`frontend/`, React + Vite + TypeScript). Requiere Node 20+.
+
+- **Buscar negocios** (pantalla principal): pegás una coordenada o hacés clic en el mapa, elegís el radio y ves el círculo y los puntos que se van a recorrer antes de buscar. Al lanzar la búsqueda te lleva a sus resultados.
+- **Búsquedas**: todas las búsquedas quedan guardadas con sus resultados. Cada una se abre con su mapa (color según la web: sin web, solo redes, agregador, dominio propio) y una tabla con teléfono, rating, % de quejas y de recomendación; en vivo mientras corre. Filtros, guardar en Mis prospectos, exportar a Excel/CSV, repetir o eliminar del historial.
+- **Mis prospectos**: tablero Kanban con seis columnas (Pendiente, Contactado, Propuesta enviada, Cerrado, Rechazado, Freezado). Se arrastran las tarjetas; cada prospecto tiene ficha con contacto, nota e historial de cambios. Exporta a Excel/CSV con estado y nota.
+- **Análisis del sector**: independiente de las búsquedas. Se elige rubro y zona; releva sus propios negocios en Maps y analiza las reseñas negativas de los más quejados (ver más abajo).
+- Mapa: Leaflet + OpenStreetMap (sin claves).
+
+```powershell
+cd frontend
+npm install          # la primera vez
+npm run build        # deja el sitio en frontend/dist
+```
+
+Con el build hecho, la API sirve la interfaz en http://127.0.0.1:8000 (levantar la API como se explica abajo). Para desarrollar con recarga en caliente: API corriendo y `npm run dev` dentro de `frontend` (http://localhost:5173; las llamadas a `/api` pasan a la API). Tests: `npm test`.
+
 ## API (FastAPI)
 
 Es la base del nuevo frontend: expone el motor por HTTP, con progreso en vivo.
@@ -44,10 +62,12 @@ Queda en http://127.0.0.1:8000 (solo local) y la documentación interactiva en h
 | `GET /api/searches/{id}/results` | Resultados con filtros (`min_score`, `only_no_web`, `category`, `saved`) |
 | `POST /api/searches/{id}/save` | Guarda resultados elegidos en Mis prospectos |
 | `GET /api/searches/{id}/export` | Exporta resultados a `xlsx` o `csv` |
-| `GET /api/prospects`, `POST /api/prospects/remove`, `GET /api/prospects/export` | Mis prospectos |
+| `GET /api/prospects`, `POST /api/prospects/remove`, `GET /api/prospects/export` | Mis prospectos (con estado, nota y desde cuándo está en esa columna) |
+| `PATCH /api/prospects/{id}`, `GET /api/prospects/{id}/events` | Mover de columna o cambiar la nota; historial de cambios |
 | `GET /api/active` | Búsqueda en curso (para reengancharse tras recargar la página) |
 | `GET /api/logs`, `GET /api/logs/tail` | Visor de logs |
 | `GET /api/sector?run_ids=1,2` | **Análisis básico del sector** (sin costo ni IA): digitalización, reputación, rubros, temas y candidatos a dolor |
+| `POST /api/zone/preview` | Zona a recorrer (forma, puntos de la grilla y cantidad de búsquedas) para dibujarla antes de buscar |
 | `GET /api/integrations` | Qué claves están configuradas (Apify, Groq). Nunca devuelve las claves |
 | `GET /api/config`, `GET /api/stats`, `GET /api/health` | Valores por defecto, métricas y estado |
 
@@ -78,8 +98,8 @@ Para leer reseñas completas se usa un proveedor externo; Maps sin sesión solo 
 
 | Endpoint | Para qué |
 |---|---|
-| `POST /api/sector/deep/estimate` | Lista corta (negocios con más reseñas de 1-3★ según el histograma), reseñas a comprar, costo y minutos estimados. No gasta |
-| `POST /api/sector/deep` | Inicia con `max_cost_usd` confirmado (si el costo estimado ya no entra, devuelve 409) |
+| `POST /api/sector/deep/estimate` | Con rubro, coordenada, radio y cantidad de casos: costo máximo, reseñas máximas y minutos estimados. No gasta |
+| `POST /api/sector/deep` | Inicia con `max_cost_usd` confirmado: releva los negocios en Maps (base aparte `data/sector.db`), elige los más quejados y, si el gasto no alcanza, deja afuera los menos quejados. El buscador de Maps corre de a uno: si hay una búsqueda en curso devuelve 409 |
 | `GET /api/sector/deep`, `GET /api/sector/deep/{id}` | Corridas, progreso por etapa e informe |
 | `POST /api/sector/deep/{id}/stop` | Detiene y arma un informe parcial con lo ya analizado |
 | `GET /api/sector/deep/{id}/problem?theme=&problem=` | Toda la evidencia de un problema (citas con negocio, estrellas y fecha) |
@@ -155,6 +175,13 @@ gmaps_scraper/
 ├── progress.py           # Traduce el log de la CLI a eventos de progreso
 ├── zone.py               # Descripción de zona y rubros, compartidos por la CLI y la API
 └── main.py               # CLI (scrape, export, stats)
+
+frontend/                 # Interfaz React (Vite + TypeScript), solo PC y modo oscuro
+└── src/
+    ├── api.ts            # Tipos y llamadas a la API
+    ├── App.tsx           # Estructura, navegación y estado de las integraciones
+    ├── search/           # Buscar negocios: mapa, formulario, progreso en vivo y resultados
+    └── deep/             # Análisis profundo: nuevo análisis, progreso, informe y evidencia
 ```
 
 ## Lead score

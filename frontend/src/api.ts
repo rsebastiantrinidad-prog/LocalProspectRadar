@@ -1,0 +1,322 @@
+// Tipos y llamadas a la API de FastAPI. Las rutas son relativas: en desarrollo Vite las pasa a :8000 y
+// en producción la misma API sirve el front.
+
+export type RunStatus = "running" | "done" | "stopped" | "error";
+
+export interface Search {
+  id: number;
+  status: RunStatus;
+  started_at: string;
+  finished_at: string | null;
+  categories: string[];
+  zone: string;
+  params: SearchParams;
+  results_count: number;
+  no_web_count?: number; // sin sitio propio: sin web, solo redes o agregador
+}
+
+// Parámetros guardados de una búsqueda (sirven para redibujar su zona y repetirla).
+export interface SearchParams {
+  limit?: number;
+  radius_km?: number;
+  step_km?: number;
+  zoom?: number;
+  location?: string | null;
+  lat?: number | null;
+  lon?: number | null;
+  bbox?: string | null; // "min_lat,max_lat,min_lon,max_lon"
+  shape?: "circle" | "square" | null;
+  side_km?: number | null;
+}
+
+export interface AppConfig {
+  default_categories: string[];
+  defaults: { limit: number; step_km: number; zoom: number; radius_km: number };
+  limits: { max_results: number; max_radius_km: number; min_step_km: number; max_step_km: number };
+  website_labels: Record<WebsiteType, string>;
+}
+
+export type WebsiteType = "none" | "social_media" | "aggregator" | "custom_domain";
+
+export interface Reputation {
+  stars: Record<string, number>;
+  total: number;
+  negative_ratio: number | null;
+  positive_ratio: number | null;
+  topics: { topic: string; count: number }[];
+  reviews: { stars: number | null; date: string | null; text: string | null; owner_replied: boolean }[];
+}
+
+export interface Lead {
+  id: string;
+  name: string;
+  query_category: string;
+  detected_category: string | null;
+  address: string | null;
+  phone: string | null;
+  raw_website: string | null;
+  website_type: WebsiteType;
+  rating: number | null;
+  reviews_count: number;
+  latitude: number | null;
+  longitude: number | null;
+  maps_url: string | null;
+  lead_score: number;
+  distance_km: number | null;
+  saved?: boolean | null;
+  reputation?: Reputation | null;
+  // solo en Mis prospectos
+  status?: ProspectStatus;
+  note?: string | null;
+  status_updated_at?: string | null;
+}
+
+export type ProspectStatus = "pendiente" | "contactado" | "propuesta" | "cerrado" | "rechazado" | "freezado";
+
+export interface ProspectEvent {
+  status: ProspectStatus;
+  detail: string | null;
+  at: string;
+}
+
+export interface ZoneIn {
+  mode: "coord";
+  coord: string;
+  shape: "circle";
+  radius_km: number;
+}
+
+export interface ZonePreview {
+  center: [number, number] | null;
+  shape: "circle" | "square" | "bbox";
+  radius_km: number | null;
+  bbox: [number, number, number, number] | null;
+  points: [number, number][];
+  points_total: number;
+  categories: number;
+  searches: number;
+  label: string;
+}
+
+export interface SearchIn {
+  categories: string[];
+  zone: ZoneIn;
+  limit: number;
+  step_km: number;
+  zoom: number;
+  with_reputation: boolean;
+  show_browser: boolean;
+}
+
+// Estado en vivo de una búsqueda (eventos `snapshot` y `progress`).
+export interface SearchProgress {
+  run_id: number;
+  status: "running" | "stopping";
+  limit: number;
+  results: number;
+  phase: string;
+  problems: number;
+  stopping: boolean;
+  category: string | null;
+  search: { current: number; total: number };
+  cards: { current: number; total: number };
+}
+
+export interface Activity {
+  ts: string;
+  kind: string;
+  text: string;
+}
+
+export interface Integrations {
+  apify: { configured: boolean };
+  groq: { configured: boolean; model: string | null };
+}
+
+// Análisis del sector: un rubro alrededor de un punto. El análisis releva sus propios negocios en Maps.
+export interface SectorIn {
+  category: string;
+  coord: string;
+  radius_km: number;
+  discover_limit: number;
+  max_businesses: number;
+  reviews_per_business: number;
+  max_stars: number;
+  min_negatives: number;
+}
+
+export interface SectorEstimate {
+  search_points: number;
+  max_reviews: number;
+  max_cost_usd: number;
+  suggested_max_cost_usd: number;
+  minutes: { discover: number; analysis: number; total: number };
+  integrations: { apify: boolean; groq: boolean };
+  busy: { search: boolean; deep: number | null };
+}
+
+export type Stage = "discover" | "fetch" | "classify" | "merge" | "report" | "done";
+
+export interface DeepProgress {
+  stage?: Stage;
+  discover?: { found: number; limit: number; phase?: string; search: { current: number; total: number } };
+  fetch?: { runs_done: number; runs_total: number; reviews: number; cost_usd: number };
+  classify?: { done: number; total: number; tokens?: number; elapsed_s?: number; per_minute?: number | null; eta_s?: number | null };
+  fetch_errors?: string[];
+}
+
+export interface Quote {
+  text: string;
+  business: string;
+  stars: number | null;
+  gravity: number;
+  date: string | null;
+  review_id: string;
+  label?: string;
+}
+
+export type Scope = "sector" | "varios" | "concentrado" | "un negocio";
+
+export interface ReportProblem {
+  theme: string;
+  theme_title: string;
+  problem: string;
+  reviews: number;
+  share_reviews: number | null;
+  businesses: number;
+  share_businesses: number;
+  scope: Scope;
+  top_business: { name: string; share: number };
+  gravity_avg: number;
+  severe: number;
+  recent: number;
+  last_seen: string | null;
+  variants: string[];
+  quotes: Quote[];
+}
+
+export interface ReportTheme {
+  theme: string;
+  title: string;
+  reviews: number;
+  share_reviews: number | null;
+  businesses: number;
+  share_businesses: number | null;
+  severe_share: number | null;
+  problems: string[];
+  single_mentions: number;
+}
+
+export interface ReportBusiness {
+  lead_id: string;
+  name: string;
+  reviews: number;
+  with_problems: number;
+  share_with_problems: number | null;
+  negative_ratio: number | null;
+  top_problems: string[];
+  themes: Record<string, number>;
+}
+
+export interface DeepReport {
+  sector: string;
+  generated_at: string;
+  coverage: {
+    businesses: number;
+    reviews: number;
+    reviews_with_problems: number;
+    problems: number;
+    groups: number;
+    from: string | null;
+    to: string | null;
+    recent_reviews: number;
+  };
+  themes: ReportTheme[];
+  problems: ReportProblem[];
+  businesses: ReportBusiness[];
+  run: { cost_usd: number; stopped: boolean; model: string | null; classified: number; failed: number; tokens: number };
+  discovery?: { found: number; with_reputation: number; analyzed: number; left_out_for_budget: number; skipped: Record<string, number> };
+}
+
+export interface DeepRun {
+  id: number;
+  created_at: string;
+  finished_at: string | null;
+  status: RunStatus;
+  params: Partial<SectorIn> & { sector: string; max_cost_usd: number; lead_ids: string[]; lat?: number; lon?: number };
+  progress: DeepProgress | null;
+  report?: DeepReport | null;
+  error: string | null;
+  cost_usd: number;
+}
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+function detailMessage(detail: unknown): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    // errores de validación de FastAPI: [{loc, msg}, ...]; los de pydantic vienen con "Value error, " adelante
+    return detail
+      .map((d) => (d && typeof d === "object" && "msg" in d ? String(d.msg) : String(d)).replace(/^Value error, /, ""))
+      .join(" · ");
+  }
+  return "Error inesperado de la API";
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, { ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
+  } catch {
+    throw new ApiError("No se pudo conectar con la API. ¿Está corriendo en http://127.0.0.1:8000?", 0);
+  }
+  if (!response.ok) {
+    let message = response.statusText || `Error ${response.status}`;
+    try {
+      message = detailMessage((await response.json()).detail);
+    } catch {
+      /* respuesta sin JSON */
+    }
+    throw new ApiError(message, response.status);
+  }
+  if (response.status === 204) return null as T;
+  return response.json() as Promise<T>;
+}
+
+const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
+
+export const api = {
+  integrations: () => request<Integrations>("/api/integrations"),
+  config: () => request<AppConfig>("/api/config"),
+  searches: () => request<Search[]>("/api/searches"),
+  search: (id: number) => request<Search>(`/api/searches/${id}`),
+  active: () => request<{ active: SearchProgress | null }>("/api/active"),
+  zonePreview: (body: { zone: ZoneIn; step_km: number; categories: string[] }) =>
+    request<ZonePreview>("/api/zone/preview", post(body)),
+  startSearch: (body: SearchIn) => request<Search>("/api/searches", post(body)),
+  stopSearch: (id: number) => request<{ stopping: boolean }>(`/api/searches/${id}/stop`, post({})),
+  deleteSearch: (id: number) => request<null>(`/api/searches/${id}`, { method: "DELETE" }),
+  results: (id: number) => request<Lead[]>(`/api/searches/${id}/results`),
+  saveResults: (id: number, ids: string[]) => request<{ saved: number }>(`/api/searches/${id}/save`, post({ ids })),
+  prospects: () => request<Lead[]>("/api/prospects"),
+  updateProspect: (id: string, body: { status?: ProspectStatus; note?: string }) =>
+    request<Lead>(`/api/prospects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  prospectEvents: (id: string) => request<ProspectEvent[]>(`/api/prospects/${encodeURIComponent(id)}/events`),
+  removeProspects: (ids: string[]) => request<{ removed: number }>("/api/prospects/remove", post({ ids })),
+  prospectsExportUrl: (format: "xlsx" | "csv") => `/api/prospects/export?format=${format}`,
+  exportUrl: (id: number, format: "xlsx" | "csv", ids: string[] = []) =>
+    `/api/searches/${id}/export?${new URLSearchParams(ids.length ? { format, ids: ids.join(",") } : { format })}`,
+  deepRuns: () => request<DeepRun[]>("/api/sector/deep"),
+  deepRun: (id: number) => request<DeepRun>(`/api/sector/deep/${id}`),
+  estimate: (body: SectorIn) => request<SectorEstimate>("/api/sector/deep/estimate", post(body)),
+  start: (body: SectorIn & { max_cost_usd: number }) => request<DeepRun>("/api/sector/deep", post(body)),
+  stop: (id: number) => request<{ id: number; stopping: boolean }>(`/api/sector/deep/${id}/stop`, post({})),
+  problem: (id: number, theme: string, problem: string) =>
+    request<{ theme: string; problem: string; quotes: Quote[] }>(
+      `/api/sector/deep/${id}/problem?${new URLSearchParams({ theme, problem })}`,
+    ),
+};

@@ -1,0 +1,149 @@
+import { useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
+
+import { api, type Lead, type ProspectStatus } from "../api";
+import type { Go } from "../App";
+import { Alert, Spinner } from "../components/ui";
+import { num, pct } from "../format";
+import { WEB } from "../search/web";
+import { ProspectDrawer } from "./ProspectDrawer";
+import { daysSince, STATUSES } from "./statuses";
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function Card({ lead, onOpen, onDragStart }: { lead: Lead; onOpen: () => void; onDragStart: (e: DragEvent) => void }) {
+  const rep = lead.reputation;
+  const since = daysSince(lead.status_updated_at);
+  return (
+    <button className="kanban-card" draggable onDragStart={onDragStart} onClick={onOpen} aria-label={`Abrir ${lead.name}`}>
+      <span className="kanban-card-title">{lead.name}</span>
+      <span className="small faint">{lead.detected_category ?? lead.query_category}</span>
+      <span className="row wrap" style={{ gap: 6 }}>
+        <span className={`chip ${WEB[lead.website_type].chip}`}>{WEB[lead.website_type].label}</span>
+        {rep?.total ? <span className={`chip${(rep.negative_ratio ?? 0) >= 0.15 ? " orange" : ""}`}>{pct(rep.negative_ratio)} quejas</span> : null}
+      </span>
+      {(lead.phone || since) && (
+        <span className="kanban-card-foot small muted">
+          <span>{lead.phone ?? ""}</span>
+          {since && <span className="faint">{since}</span>}
+        </span>
+      )}
+      {lead.note && <span className="kanban-card-note small">{lead.note}</span>}
+    </button>
+  );
+}
+
+export function ProspectsPage({ go }: { go: Go }) {
+  const [leads, setLeads] = useState<Lead[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const [category, setCategory] = useState("");
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<ProspectStatus | null>(null);
+
+  useEffect(() => {
+    api.prospects().then(setLeads).catch((e) => setError(errorText(e)));
+  }, []);
+
+  const categories = useMemo(() => [...new Set((leads ?? []).map((l) => l.query_category))].sort((a, b) => a.localeCompare(b, "es")), [leads]);
+  const shown = useMemo(() => {
+    const q = text.trim().toLowerCase();
+    return (leads ?? []).filter((l) => (!category || l.query_category === category)
+      && (!q || `${l.name} ${l.phone ?? ""} ${l.note ?? ""} ${l.address ?? ""}`.toLowerCase().includes(q)));
+  }, [leads, text, category]);
+
+  const replace = useCallback((lead: Lead) => setLeads((prev) => prev?.map((l) => (l.id === lead.id ? lead : l)) ?? prev), []);
+
+  // mover de columna: se ve al instante y, si la API falla, vuelve a donde estaba
+  const move = useCallback(async (id: string, status: ProspectStatus) => {
+    const before = leads?.find((l) => l.id === id);
+    if (!before || before.status === status) return;
+    setLeads((prev) => prev?.map((l) => (l.id === id ? { ...l, status, status_updated_at: new Date().toISOString() } : l)) ?? prev);
+    try {
+      replace(await api.updateProspect(id, { status }));
+      setError(null);
+    } catch (e) {
+      replace(before);
+      setError(`No se pudo mover "${before.name}": ${errorText(e)}`);
+      throw e;
+    }
+  }, [leads, replace]);
+
+  const onDrop = (status: ProspectStatus) => (e: DragEvent) => {
+    e.preventDefault();
+    setDragOver(null);
+    const id = e.dataTransfer.getData("text/plain");
+    if (id) move(id, status).catch(() => undefined);
+  };
+
+  const open = leads?.find((l) => l.id === openId) ?? null;
+
+  return (
+    <div className="page page-wide">
+      <div className="page-header">
+        <div>
+          <h1>Mis prospectos</h1>
+          <p>Seguí cada negocio que elegiste: arrastrá la tarjeta a otra columna a medida que avanza la conversación.</p>
+        </div>
+        <div className="row">
+          <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("xlsx")} download>Exportar a Excel</a>
+          <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("csv")} download>CSV</a>
+        </div>
+      </div>
+
+      {error && <div style={{ marginBottom: 14 }}><Alert kind="error">{error}</Alert></div>}
+
+      {leads == null ? <Spinner label="Cargando prospectos…" /> : leads.length === 0 ? (
+        <div className="card empty">
+          <p>Todavía no guardaste prospectos. Abrí una búsqueda, marcá los negocios que te interesan y tocá "Guardar en Mis prospectos".</p>
+          <button className="btn btn-primary" onClick={() => go("busquedas")}>Ver búsquedas</button>
+        </div>
+      ) : (
+        <>
+          <div className="filters">
+            <input className="input" style={{ width: 260 }} placeholder="Buscar por nombre, teléfono o nota…" value={text}
+              onChange={(e) => setText(e.target.value)} aria-label="Buscar prospectos" />
+            {categories.length > 1 && (
+              <select className="select" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Rubro">
+                <option value="">Todos los rubros</option>
+                {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            )}
+            <span className="spacer" />
+            <span className="small muted">{num(shown.length)} de {num(leads.length)} prospectos</span>
+          </div>
+
+          <div className="kanban">
+            {STATUSES.map((col) => {
+              const cards = shown.filter((l) => (l.status ?? "pendiente") === col.key);
+              return (
+                <section key={col.key} className={`kanban-col${dragOver === col.key ? " drop" : ""}`} aria-label={col.label}
+                  onDragOver={(e) => { e.preventDefault(); setDragOver(col.key); }}
+                  onDragLeave={() => setDragOver((d) => (d === col.key ? null : d))}
+                  onDrop={onDrop(col.key)}>
+                  <header className="kanban-col-head" style={{ borderTopColor: col.color }} title={col.help}>
+                    <span>{col.label}</span>
+                    <span className="kanban-count">{cards.length}</span>
+                  </header>
+                  <div className="kanban-cards">
+                    {cards.map((l) => (
+                      <Card key={l.id} lead={l} onOpen={() => setOpenId(l.id)}
+                        onDragStart={(e) => { e.dataTransfer.setData("text/plain", l.id); e.dataTransfer.effectAllowed = "move"; }} />
+                    ))}
+                    {cards.length === 0 && <span className="kanban-empty">Arrastrá acá</span>}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {open && (
+        <ProspectDrawer lead={open} onClose={() => setOpenId(null)} onMove={move} onSaved={replace}
+          onRemoved={(id) => { setLeads((prev) => prev?.filter((l) => l.id !== id) ?? prev); setOpenId(null); }} />
+      )}
+    </div>
+  );
+}
