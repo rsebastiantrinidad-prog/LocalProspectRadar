@@ -205,7 +205,7 @@ describe("análisis del sector", () => {
     const now = Date.now();
     const iso = (ms: number) => new Date(now + ms).toISOString();
     const quota = { since: iso(-20 * 60_000), until: iso(7 * 60_000), daily_limit: 200000 };
-    mockApi({
+    const calls = mockApi({
       ...base,
       "GET /api/integrations": () => ({ json: { apify: { configured: true }, groq: { configured: true, model: "openai/gpt-oss-120b", quota } } }),
       "GET /api/sector/deep": () => ({ json: [run("running")] }),
@@ -215,6 +215,7 @@ describe("análisis del sector", () => {
           paused: { reason: "daily", since: quota.since, at: iso(-3 * 60_000), until: quota.until },
           quota: { daily_limit: 200000, since: quota.since, tokens_per_review: 286, reviews_per_hour: 29.1, eta_s: 221000 } },
       } }) }),
+      "POST /api/sector/deep/3/skip": () => ({ status: 202, json: { id: 3, skipping: true } }),
     });
     render(<App />);
 
@@ -237,6 +238,26 @@ describe("análisis del sector", () => {
     await user.click(within(toast).getByRole("button", { name: "Cerrar aviso" }));
     expect(screen.queryByRole("status", { name: "Sin cupo de Groq" })).toBeNull();
     expect(sessionStorage.getItem("lpr.quota.seen")).toBe(quota.since);
+
+    // en vez de esperar, pasar al informe con lo ya clasificado
+    expect(within(pause).getByText(/o seguí esperando/)).toBeInTheDocument();
+    await user.click(within(pause).getByRole("button", { name: "Pasar al informe con lo ya clasificado" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.path === "/api/sector/deep/3/skip")).toBe(true));
+  });
+
+  it("un informe hecho sin esperar el cupo dice cuánto falta y se puede reanudar", async () => {
+    window.location.hash = "#/sector/3";
+    mockApi({
+      ...base,
+      "GET /api/sector/deep": () => ({ json: [run("stopped")] }),
+      "GET /api/sector/deep/3": () => ({ json: run("stopped", { report: { ...REPORT, run: { ...REPORT.run, stopped: false,
+        skipped_classification: true, pending_reviews: 1204, merge_pending: true } } }) }),
+    });
+    render(<App />);
+    expect(await screen.findByText(/se pasó al informe sin esperar el cupo de Groq/)).toBeInTheDocument();
+    expect(screen.getByText(/Quedan 1\.204 reseñas por clasificar y las etiquetas sin unificar/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reanudar análisis" })).toBeInTheDocument();
+    expect(screen.getByText("Personal grosero")).toBeInTheDocument(); // el informe con lo ya clasificado
   });
 
   it("un análisis interrumpido se reanuda con un botón y vuelve a mostrar el progreso hasta terminar", async () => {

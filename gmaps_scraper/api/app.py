@@ -138,9 +138,17 @@ def create_app(
             db.mark_stale_runs(status="stopped")  # búsquedas que quedaron "en curso" de un apagado anterior
         deep_store.mark_stale_runs()
         log.info("API lista · base: %s", db_path)
-        yield
-        await runner.shutdown()
-        await asyncio.to_thread(deep_runner.shutdown)
+        try:
+            yield
+        finally:
+            # con Ctrl+C el cierre llega cancelado: sin el finally, el análisis seguiría esperando el cupo de Groq y el
+            # proceso no terminaría nunca. Primero el aviso de detener (inmediato), después esperar lo que haga falta.
+            deep_runner.request_stop()
+            try:
+                await runner.shutdown()
+                await asyncio.to_thread(deep_runner.shutdown)
+            except asyncio.CancelledError:
+                log.info("Cierre interrumpido: el análisis ya recibió el aviso de detenerse")
 
     app = FastAPI(title="Local Prospect Radar", version="0.1.0", lifespan=lifespan)
     app.state.runner = runner

@@ -264,7 +264,12 @@ export interface DeepReport {
   themes: ReportTheme[];
   problems: ReportProblem[];
   businesses: ReportBusiness[];
-  run: { cost_usd: number; stopped: boolean; model: string | null; classified: number; failed: number; tokens: number };
+  run: {
+    cost_usd: number; stopped: boolean; model: string | null; classified: number; failed: number; tokens: number;
+    skipped_classification?: boolean; // se pasó al informe sin esperar el cupo de Groq
+    pending_reviews?: number;         // reseñas que quedaron por clasificar
+    merge_pending?: boolean;          // la unificación de etiquetas quedó para cuando se reanude
+  };
   discovery?: { found: number; with_reputation: number; analyzed: number; left_out_for_budget: number; skipped: Record<string, number> };
 }
 
@@ -445,6 +450,7 @@ export const api = {
   start: (body: SectorIn & { max_cost_usd: number }) => request<DeepRun>("/api/sector/deep", post(body)),
   stop: (id: number) => request<{ id: number; stopping: boolean }>(`/api/sector/deep/${id}/stop`, post({})),
   resume: (id: number) => request<DeepRun>(`/api/sector/deep/${id}/resume`, post({})),
+  skip: (id: number) => request<{ id: number; skipping: boolean }>(`/api/sector/deep/${id}/skip`, post({})),
   problem: (id: number, theme: string, problem: string) =>
     request<{ theme: string; problem: string; quotes: Quote[] }>(
       `/api/sector/deep/${id}/problem?${new URLSearchParams({ theme, problem })}`,

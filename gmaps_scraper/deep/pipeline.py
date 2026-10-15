@@ -22,7 +22,7 @@ from typing import Callable, Optional
 from gmaps_scraper.config import DEEP_DB_PATH, RUNS_DIR
 from gmaps_scraper.deep.aggregate import build_report
 from gmaps_scraper.deep.budget import GroqBudget, reviews_upper_bound
-from gmaps_scraper.deep.classifier import Classifier, RateLimitHit, ReviewJob, TokenLimiter
+from gmaps_scraper.deep.classifier import QUOTA, Cancelled, Classifier, RateLimitHit, ReviewJob, TokenLimiter
 from gmaps_scraper.deep.discover import discover, estimate_minutes, search_points
 from gmaps_scraper.deep.fetch import (
     PLACES_PER_RUN, FetchStats, FetchTarget, estimate_cost, fetch_reviews, place_ids, plan_runs,
@@ -198,8 +198,10 @@ class DeepAnalysis:
         request: SectorRequest,
         max_cost_usd: float,
         should_stop: Callable[[], bool] = lambda: False,
+        should_skip: Callable[[], bool] = lambda: False,
     ) -> dict:
-        """Relevamiento + análisis completo. Devuelve el informe (parcial si se detuvo)."""
+        """Relevamiento + análisis completo. Devuelve el informe (parcial si se detuvo).
+        `should_skip`: cortar la clasificación y pasar al informe con lo ya clasificado (sin esperar el cupo de Groq)."""
         progress: dict = {"stage": "discover"}
 
         def save(**parts) -> None:
@@ -220,7 +222,7 @@ class DeepAnalysis:
         run = self.store.get_run(run_id) or {}
         self.store.update_run(run_id, params={**(run.get("params") or {}),
                                               "lead_ids": [b["lead_id"] for b in plan["businesses"]]})
-        report = self.run(run_id, plan, max_cost_usd, should_stop, progress=progress)
+        report = self.run(run_id, plan, max_cost_usd, should_stop, progress=progress, should_skip=should_skip)
         reasons: dict[str, int] = {}
         for s in plan["skipped"]:
             reasons[s["reason"]] = reasons.get(s["reason"], 0) + 1
@@ -233,7 +235,8 @@ class DeepAnalysis:
         }
         return report
 
-    def resume_sector(self, run_id: int, should_stop: Callable[[], bool] = lambda: False) -> dict:
+    def resume_sector(self, run_id: int, should_stop: Callable[[], bool] = lambda: False,
+                      should_skip: Callable[[], bool] = lambda: False) -> dict:
         """Retoma un análisis detenido o interrumpido: mismos negocios (no vuelve a relevar en Maps), baja solo las
         reseñas que falten, clasifica las pendientes y arma el informe. Lo ya pagado y lo ya clasificado no se repite."""
         run = self.store.get_run(run_id)
@@ -259,7 +262,7 @@ class DeepAnalysis:
         progress = dict(run.get("progress") or {})
         progress.pop("fetch_errors", None)
         previous = (run.get("report") or {}).get("discovery") or {}
-        report = self.run(run_id, plan, remaining, should_stop, progress=progress, base_cost=spent)
+        report = self.run(run_id, plan, remaining, should_stop, progress=progress, base_cost=spent, should_skip=should_skip)
         report["discovery"] = {
             "found": previous.get("found") or (progress.get("discover") or {}).get("found") or len(rows),
             "with_reputation": previous.get("with_reputation") or len(rows),
@@ -277,6 +280,7 @@ class DeepAnalysis:
         should_stop: Callable[[], bool] = lambda: False,
         progress: Optional[dict] = None,
         base_cost: float = 0.0,
+        should_skip: Callable[[], bool] = lambda: False,
     ) -> dict:
         """Corre el plan y devuelve el informe (parcial si se detuvo). Guarda el progreso en la corrida.
         `base_cost`: lo ya gastado en Apify por la corrida antes de reanudarla."""
@@ -318,7 +322,9 @@ class DeepAnalysis:
         # 2) clasificación
         pending = [] if should_stop() else store.pending_reviews(PROMPT_VERSION, lead_ids, params.max_stars)
         chat: Optional[ChatClient] = None
-        limiter = TokenLimiter(self.tpm, should_stop=should_stop)
+        # detener y "pasar al informe" cortan la clasificación (también una espera larga de cupo)
+        stop_classify = lambda: should_stop() or should_skip()  # noqa: E731
+        limiter = TokenLimiter(self.tpm, should_stop=stop_classify)
         classify_stats = None
         if pending:
             chat = self.chat_factory()
@@ -372,7 +378,7 @@ class DeepAnalysis:
 
             save(stage="classify", classify={"done": 0, "total": len(pending)})
             classifier.classify(
-                [ReviewJob(r["review_id"], r["text"]) for r in pending], on_progress=on_progress, should_stop=should_stop,
+                [ReviewJob(r["review_id"], r["text"]) for r in pending], on_progress=on_progress, should_stop=stop_classify,
                 on_batch=lambda done: store.save_analyses(PROMPT_VERSION, model, [(a.review_id, a.problems) for a in done]),
                 on_wait=on_wait, on_usage=self.budget.record_usage,
             )
@@ -383,7 +389,15 @@ class DeepAnalysis:
         problems = store.problem_rows(PROMPT_VERSION, lead_ids)
         groups = store.label_groups(sector)
         merge_stats = None
-        if not should_stop() and any((p["theme"], p["label"]) not in groups for p in problems):
+        pending_left = len(store.pending_reviews(PROMPT_VERSION, lead_ids, params.max_stars)) if (pending and not should_stop()) else 0
+        skip_requested = should_skip() and not should_stop()
+        skipped = skip_requested and pending_left > 0
+        quota_out = lambda: QUOTA.snapshot() is not None  # noqa: E731
+        # "pasar al informe" no espera el cupo tampoco para unificar: si se agota, la unificación queda para cuando se
+        # reanude (forzarla dejaría etiquetas sueltas guardadas como grupos para siempre)
+        limiter.should_stop = (lambda: should_stop() or quota_out()) if skip_requested else should_stop
+        merge_blocked = skip_requested and quota_out()
+        if not should_stop() and not merge_blocked and any((p["theme"], p["label"]) not in groups for p in problems):
             if chat is None:
                 try:
                     chat = self.chat_factory()
@@ -393,7 +407,11 @@ class DeepAnalysis:
                 save(stage="merge")
                 merger = LabelMerger(chat, limiter)
                 merger.on_usage = self.budget.record_usage
-                new = merger.merge(sector, problems, groups, should_stop)
+                try:
+                    new = merger.merge(sector, problems, groups, should_stop)
+                except Cancelled:  # se detuvo o se agotó el cupo a mitad: no se guarda nada, se completa al reanudar
+                    new = {}
+                    merge_blocked = skip_requested and not should_stop()
                 store.save_label_groups(sector, new)
                 groups.update(new)
                 merge_stats = asdict(merger.stats)
@@ -409,5 +427,9 @@ class DeepAnalysis:
             "failed": classify_stats.failed if classify_stats else 0,
             "tokens": classify_stats.tokens if classify_stats else 0,
             "merge": merge_stats,
+            # se pasó al informe sin esperar el cupo de Groq: lo que falta se clasifica al reanudar
+            "skipped_classification": bool(skipped),
+            "pending_reviews": pending_left,
+            "merge_pending": bool(merge_blocked),
         }
         return report

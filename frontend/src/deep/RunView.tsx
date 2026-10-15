@@ -19,7 +19,7 @@ type Classify = NonNullable<NonNullable<DeepRun["progress"]>["classify"]>;
 
 // Groq sin cupo: el análisis no está trabajando, está esperando. Cuenta regresiva hasta el próximo intento
 // y el ritmo real (el que permite la recarga del cupo diario).
-function QuotaPause({ c, now }: { c: Classify; now: number }) {
+function QuotaPause({ c, now, onSkip, skipping }: { c: Classify; now: number; onSkip: () => void; skipping: boolean }) {
   const pause = c.paused!;
   const at = Date.parse(pause.at), until = Date.parse(pause.until);
   const left = Math.max(0, Math.round((until - now) / 1000));
@@ -41,12 +41,22 @@ function QuotaPause({ c, now }: { c: Classify; now: number }) {
           Lo ya clasificado está guardado: si lo detenés y lo volvés a lanzar otro día, no se paga ni se clasifica de nuevo.
           El plan Developer de Groq sube el cupo.
         </span>
+        <div className="row wrap" style={{ gap: 10 }}>
+          <button className="btn btn-primary btn-sm" onClick={onSkip} disabled={skipping}>
+            {skipping ? "Pasando al informe…" : "Pasar al informe con lo ya clasificado"}
+          </button>
+          <span className="small">
+            o seguí esperando. Si pasás al informe, lo que falta queda pendiente y se completa con «Reanudar».
+          </span>
+        </div>
       </div>
     </Alert>
   );
 }
 
-function RunProgress({ run, stopping, onStop }: { run: DeepRun; stopping: boolean; onStop: () => void }) {
+function RunProgress({ run, stopping, onStop, skipping, onSkip }: {
+  run: DeepRun; stopping: boolean; onStop: () => void; skipping: boolean; onSkip: () => void;
+}) {
   const p = run.progress ?? {};
   const now = Date.now();
   const c = p.classify;
@@ -101,7 +111,7 @@ function RunProgress({ run, stopping, onStop }: { run: DeepRun; stopping: boolea
         )}
         {stage === "classify" && c && (
           <div className="stack" style={{ gap: 8 }}>
-            {paused && <QuotaPause c={c} now={now} />}
+            {paused && <QuotaPause c={c} now={now} onSkip={onSkip} skipping={skipping} />}
             <Progress label="Detección de problemas" value={c.total ? c.done / c.total : null} />
             <div className="row small muted">
               <span>{num(c.done)} de {num(c.total)} reseñas</span>
@@ -147,6 +157,7 @@ export function RunView({ runId, onFinished, onResumed }: { runId: number; onFin
   const [error, setError] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [skipping, setSkipping] = useState(false);
   const [pollKey, setPollKey] = useState(0); // al reanudar se vuelve a seguir el progreso
   const finished = useRef(onFinished);
   finished.current = onFinished;
@@ -177,12 +188,24 @@ export function RunView({ runId, onFinished, onResumed }: { runId: number; onFin
     };
   }, [runId, pollKey]);
 
+  async function skip() {
+    setSkipping(true);
+    setError(null);
+    try {
+      await api.skip(runId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setSkipping(false);
+    }
+  }
+
   async function resume() {
     setResuming(true);
     setError(null);
     try {
       setRun(await api.resume(runId));
       setStopping(false);
+      setSkipping(false);
       setPollKey((k) => k + 1);
       onResumed?.();
     } catch (e) {
@@ -210,13 +233,23 @@ export function RunView({ runId, onFinished, onResumed }: { runId: number; onFin
     <>
       {error && <Alert kind="error">{error}</Alert>}
       {run.status === "running" ? (
-        <RunProgress run={run} stopping={stopping} onStop={stop} />
+        <RunProgress run={run} stopping={stopping} onStop={stop} skipping={skipping} onSkip={skip} />
       ) : run.report ? (
         <>
           {run.status === "stopped" && (
             <Alert kind="warning">
               <div className="stack" style={{ gap: 10 }}>
-                <span><strong>Informe parcial:</strong> el análisis se detuvo antes de terminar.{canResume ? "" : " Para completarlo, volvé a estimar: lo ya pagado y analizado no se repite."}</span>
+                {run.report.run.skipped_classification || run.report.run.merge_pending ? (
+                  <span>
+                    <strong>Informe parcial:</strong> se pasó al informe sin esperar el cupo de Groq.{" "}
+                    {run.report.run.pending_reviews
+                      ? `Quedan ${num(run.report.run.pending_reviews)} reseñas por clasificar${run.report.run.merge_pending ? " y las etiquetas sin unificar" : ""}`
+                      : "Quedaron las etiquetas sin unificar"}
+                    : reanudalo cuando vuelva el cupo para completarlo.
+                  </span>
+                ) : (
+                  <span><strong>Informe parcial:</strong> el análisis se detuvo antes de terminar.{canResume ? "" : " Para completarlo, volvé a estimar: lo ya pagado y analizado no se repite."}</span>
+                )}
                 {canResume && <ResumeButton onResume={resume} resuming={resuming} />}
               </div>
             </Alert>

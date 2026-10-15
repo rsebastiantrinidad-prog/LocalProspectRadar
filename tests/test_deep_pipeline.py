@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 
 import pytest
 
@@ -271,3 +272,99 @@ def test_a_run_that_never_chose_its_businesses_cannot_be_resumed(store):
     run_id = store.create_run({"sector": "veterinarias", "lead_ids": []})
     with pytest.raises(DeepError, match="antes de elegir los negocios"):
         deep.resume_sector(run_id)
+
+
+class QuotaAfterFirstBatch(FakeGroq):
+    """Groq responde el primer lote y después se queda sin cupo diario; al cortarse, el usuario pide pasar al informe."""
+
+    def __init__(self, on_cut) -> None:
+        super().__init__()
+        self.on_cut, self.cut_calls = on_cut, 0
+
+    def chat(self, messages, **kwargs):
+        if "Reseñas:" in messages[-1]["content"] and self.classify_calls >= 1:
+            self.cut_calls += 1
+            self.on_cut()
+            raise LLMError("429: Rate limit reached for model `m` on tokens per day (TPD): Limit 200000, Used 199999, "
+                           "Requested 3000. Please try again in 20m0.0s.", status=429)
+        return super().chat(messages, **kwargs)
+
+
+def test_skipping_ahead_during_a_quota_pause_builds_the_report_with_what_is_classified(store):
+    QUOTA.clear()
+    flag = {"skip": False}
+    groq = QuotaAfterFirstBatch(on_cut=lambda: flag.update(skip=True))
+    deep = DeepAnalysis(store, apify_factory=lambda: FakeApify(), chat_factory=lambda: groq, tpm=250_000)
+    deep.workers = 1
+    plan = deep.plan(rows(), "Veterinarias", DeepParams(reviews_per_business=40))
+    run_id = store.create_run({})
+    started = time.monotonic()
+    try:
+        deep_report = deep.run(run_id, plan, max_cost_usd=1, should_skip=lambda: flag["skip"])
+        elapsed = time.monotonic() - started
+    finally:
+        QUOTA.clear()
+    r = deep_report["run"]
+    assert elapsed < 15, "no esperó los 20 minutos del cupo: cortó apenas se pidió pasar al informe"
+    assert groq.cut_calls >= 1 and groq.classify_calls == 1
+    assert r["skipped_classification"] and r["pending_reviews"] > 0 and not r["stopped"]
+    assert r["merge_pending"], "sin cupo no se unifica a la fuerza"
+    assert deep_report["coverage"]["reviews"] == store.stats()["analyzed"] > 0, "el informe usa lo ya clasificado"
+    assert store.label_groups("veterinarias") == {}, "no quedaron grupos sueltos guardados"
+
+
+class QuotaDuringMerge(FakeGroq):
+    """El usuario pasa al informe durante la clasificación; después la unificación se queda sin cupo diario."""
+
+    def __init__(self, on_classify) -> None:
+        super().__init__()
+        self.on_classify = on_classify
+
+    def chat(self, messages, **kwargs):
+        content = messages[-1]["content"]
+        if "Reseñas:" in content:
+            self.on_classify()
+        if "Etiquetas (número, etiqueta, menciones):" in content:
+            raise LLMError("429: Rate limit reached for model `m` on tokens per day (TPD): Limit 200000, Used 199999, "
+                           "Requested 3000. Please try again in 20m0.0s.", status=429)
+        return super().chat(messages, **kwargs)
+
+
+def test_skipping_never_waits_for_quota_during_merge_nor_saves_loose_groups(store):
+    QUOTA.clear()
+    flag = {"skip": False}
+    groq = QuotaDuringMerge(on_classify=lambda: flag.update(skip=True))  # pide pasar al informe en el primer lote
+    deep, _, _ = engine(store, groq=groq)
+    deep.workers = 1
+    plan = deep.plan(rows(), "Veterinarias", DeepParams(reviews_per_business=12))
+    started = time.monotonic()
+    try:
+        report = deep.run(store.create_run({}), plan, max_cost_usd=1, should_skip=lambda: flag["skip"])
+    finally:
+        QUOTA.clear()
+    assert time.monotonic() - started < 15, "no esperó los 20 minutos del cupo en la unificación"
+    assert report["run"]["skipped_classification"] and report["run"]["pending_reviews"] > 0
+    assert report["run"]["merge_pending"], "la unificación se quedó sin cupo: queda para reanudar"
+    assert store.label_groups("veterinarias") == {}, "no quedaron grupos sueltos guardados"
+    assert report["coverage"]["reviews"] > 0
+
+
+def test_stopping_during_merge_does_not_save_loose_groups(store):
+    stop = {"now": False}
+
+    class StopsAtMerge(FakeGroq):
+        def chat(self, messages, **kwargs):
+            if "Etiquetas (número, etiqueta, menciones):" in messages[-1]["content"]:
+                stop["now"] = True
+                raise LLMError("429: Rate limit reached on tokens per day (TPD): Limit 200000, Used 199999. "
+                               "Please try again in 20m0.0s.", status=429)
+            return super().chat(messages, **kwargs)
+
+    QUOTA.clear()
+    deep, _, _ = engine(store, groq=StopsAtMerge())
+    plan = deep.plan(rows(), "Veterinarias", DeepParams(reviews_per_business=12))
+    try:
+        report = deep.run(store.create_run({}), plan, max_cost_usd=1, should_stop=lambda: stop["now"])
+    finally:
+        QUOTA.clear()
+    assert report["run"]["stopped"] and store.label_groups("veterinarias") == {}

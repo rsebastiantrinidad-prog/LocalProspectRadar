@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 
-from gmaps_scraper.deep.classifier import JsonFailure, TokenLimiter, call_with_limits, normalize_label
+from gmaps_scraper.deep.classifier import Cancelled, JsonFailure, TokenLimiter, call_with_limits, normalize_label
 from gmaps_scraper.deep.taxonomy import THEME_BY_CODE
 from gmaps_scraper.llm.client import ChatClient
 
@@ -89,6 +89,8 @@ class LabelMerger:
                 first = self._merge_chunk(sector, theme, known, labels[:half])
                 return {**first, **self._merge_chunk(sector, theme, sorted(set(known) | set(first.values())), labels[half:])}
             res = None
+        except Cancelled:
+            raise  # detener o quedarse sin cupo no es un fallo: no se guardan grupos de una sola etiqueta
         except Exception as exc:  # noqa: BLE001 - unificar es opcional: cualquier otro error deja las etiquetas como están
             log.warning("No se pudieron unificar etiquetas (%s): %s", THEME_BY_CODE[theme].key, exc)
             res = None

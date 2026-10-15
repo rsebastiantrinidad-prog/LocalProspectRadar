@@ -106,6 +106,7 @@ class DeepRunner:
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._skip = threading.Event()  # pasar al informe con lo ya clasificado, sin esperar el cupo de Groq
         self.active_id: Optional[int] = None
 
     @property
@@ -124,6 +125,7 @@ class DeepRunner:
             run_id = self.store.create_run({**params, "sector": request.category, "max_cost_usd": max_cost_usd,
                                             "lat": request.lat, "lon": request.lon, "lead_ids": []})
             self._stop.clear()
+            self._skip.clear()
             self.active_id = run_id
             self.engine.discovering = True  # desde ya: no se puede lanzar una búsqueda en el medio
             self._thread = threading.Thread(target=self._work, args=(run_id, request, max_cost_usd), daemon=True,
@@ -145,6 +147,7 @@ class DeepRunner:
                 raise HTTPException(409, "Este análisis se interrumpió antes de elegir los negocios: volvé a estimar y empezarlo de nuevo")
             self.store.update_run(run_id, status="running", finished_at=None, error=None)
             self._stop.clear()
+            self._skip.clear()
             self.active_id = run_id
             self._thread = threading.Thread(target=self._work, args=(run_id, None, 0.0), daemon=True, name=f"deep-{run_id}")
             self._thread.start()
@@ -152,12 +155,15 @@ class DeepRunner:
     def _work(self, run_id: int, request: Optional[SectorRequest], max_cost_usd: float) -> None:
         try:
             if request is None:  # reanudación
-                report = self.engine.resume_sector(run_id, should_stop=self._stop.is_set)
+                report = self.engine.resume_sector(run_id, should_stop=self._stop.is_set, should_skip=self._skip.is_set)
             else:
-                report = self.engine.run_sector(run_id, request, max_cost_usd, should_stop=self._stop.is_set)
+                report = self.engine.run_sector(run_id, request, max_cost_usd, should_stop=self._stop.is_set,
+                                                should_skip=self._skip.is_set)
             run = self.store.get_run(run_id) or {}
             progress = {**(run.get("progress") or {}), "stage": "done"}
-            self.store.finish_run(run_id, "stopped" if self._stop.is_set() else "done", report=report, progress=progress)
+            done = report.get("run", {})
+            partial = self._stop.is_set() or bool(done.get("skipped_classification") or done.get("merge_pending"))
+            self.store.finish_run(run_id, "stopped" if partial else "done", report=report, progress=progress)
         except Exception as exc:  # noqa: BLE001 - cualquier falla queda registrada en la corrida
             log.exception("Análisis del sector #%d falló", run_id)
             self.store.finish_run(run_id, "error", error=str(exc))
@@ -165,11 +171,24 @@ class DeepRunner:
             self.engine.discovering = False
             self.active_id = None
 
+    def skip(self, run_id: int) -> None:
+        """Corta la espera de cupo y pasa al informe con lo ya clasificado (lo pendiente queda para reanudar)."""
+        run = self.store.get_run(run_id)
+        if self.active_id != run_id or not self.busy or run is None or run["status"] != "running":
+            raise HTTPException(409, f"El análisis #{run_id} no está en curso")
+        if ((run.get("progress") or {}).get("stage")) != "classify":
+            raise HTTPException(409, "Solo se puede pasar al informe durante la detección de problemas")
+        self._skip.set()
+
     def stop(self, run_id: int) -> bool:
         if self.active_id != run_id:
             return False
         self._stop.set()
         return True
+
+    def request_stop(self) -> None:
+        """Avisa al análisis en curso que se detenga (no espera). Corta también una espera larga de cupo."""
+        self._stop.set()
 
     def shutdown(self, wait_s: float = 10.0) -> None:
         self._stop.set()
@@ -271,6 +290,14 @@ def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callabl
             raise HTTPException(503, f"Falta configurar {' y '.join(missing)} en .env")
         runner.resume(run_id)
         return require(run_id)
+
+    @app.post("/api/sector/deep/{run_id}/skip", status_code=202, tags=["sector"])
+    def deep_skip(run_id: int) -> dict:
+        """Pasa a los pasos siguientes (unificación e informe) con lo ya clasificado, sin esperar el cupo de Groq.
+        Lo que falta clasificar queda pendiente: se completa con "Reanudar"."""
+        require(run_id)
+        runner.skip(run_id)
+        return {"id": run_id, "skipping": True}
 
     @app.post("/api/sector/deep/{run_id}/stop", status_code=202, tags=["sector"])
     def deep_stop(run_id: int) -> dict:

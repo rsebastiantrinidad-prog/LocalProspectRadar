@@ -106,6 +106,7 @@ Para leer reseñas completas se usa un proveedor externo; Maps sin sesión solo 
 | `POST /api/sector/context` | Datos públicos del rubro y su zona para cruzar con las reseñas (ver abajo) |
 | `GET /api/sector/deep`, `GET /api/sector/deep/{id}` | Corridas, progreso por etapa e informe |
 | `POST /api/sector/deep/{id}/stop` | Detiene y arma un informe parcial con lo ya analizado |
+| `POST /api/sector/deep/{id}/skip` | **Pasar al informe** sin esperar el cupo de Groq: corta la clasificación y arma el informe con lo ya clasificado. Si no hay cupo, la unificación de etiquetas también queda para después (no se guardan grupos a medias). Lo pendiente se completa con "Reanudar" |
 | `POST /api/sector/deep/{id}/resume` | **Reanuda** un análisis detenido, interrumpido o con error: mismos negocios (no vuelve a relevar en Maps), baja solo las reseñas que falten, clasifica las pendientes y suma el gasto a lo ya hecho. En la pantalla es el botón "Reanudar análisis" |
 | `GET /api/sector/deep/{id}/problem?theme=&problem=` | Toda la evidencia de un problema (citas con negocio, estrellas y fecha) |
 

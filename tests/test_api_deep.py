@@ -195,3 +195,40 @@ def test_resume_needs_the_keys(make_client, monkeypatch, tmp_path):
     run_id = DeepStore(tmp_path / "deep.db").create_run({"lead_ids": ["a"]})
     r = client.post(f"/api/sector/deep/{run_id}/resume")
     assert r.status_code == 503 and "APIFY_TOKEN" in r.json()["detail"]
+
+
+def test_skip_ahead_only_applies_to_a_running_classification(make_client, configured):
+    client = make_client(n=3, deep_engine_factory=fake_engine)
+    assert client.post("/api/sector/deep/999/skip").status_code == 404
+    run = finished(client, client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1}).json()["id"])
+    r = client.post(f"/api/sector/deep/{run['id']}/skip")
+    assert r.status_code == 409 and "no está en curso" in r.json()["detail"]
+
+
+def test_ctrl_c_still_tells_the_running_analysis_to_stop(tmp_path):
+    """Con Ctrl+C el cierre llega cancelado: igual hay que avisarle al análisis que se detenga, o el proceso queda
+    colgado esperando el cupo de Groq."""
+    import asyncio
+
+    from gmaps_scraper.api.app import create_app
+
+    app = create_app(db_path=tmp_path / "leads.db", runs_dir=tmp_path / "runs", log_dir=tmp_path / "logs",
+                     frontend_dir=tmp_path / "sin_front", configure_logging=False, deep_engine_factory=fake_engine)
+    runner = app.state.deep_runner
+
+    async def main():
+        ready = asyncio.Event()
+
+        async def serve():
+            async with app.router.lifespan_context(app):
+                ready.set()
+                await asyncio.sleep(3600)
+
+        task = asyncio.create_task(serve())
+        await ready.wait()
+        task.cancel()  # lo que hace Ctrl+C con uvicorn
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    assert runner._stop.is_set()
