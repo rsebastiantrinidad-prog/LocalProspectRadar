@@ -66,7 +66,8 @@ export function SearchPage({ go }: { go: Go }) {
       const search = await api.startSearch({
         categories: form.categories,
         zone: { mode: "coord", coord: form.coord, shape: "circle", radius_km: form.radiusKm },
-        limit: form.limit, step_km: form.stepKm, zoom: form.zoom, with_reputation: form.withReputation, show_browser: form.showBrowser,
+        limit: form.limit, min_reviews: form.minReviews, max_reviews: form.maxReviews,
+        min_rating: form.minRating, max_rating: form.maxRating, step_km: form.stepKm, zoom: form.zoom, with_reputation: form.withReputation, show_browser: form.showBrowser,
       });
       go("busquedas", search.id);
     } catch (e) {

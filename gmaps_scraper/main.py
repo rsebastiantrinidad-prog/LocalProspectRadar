@@ -23,7 +23,7 @@ from gmaps_scraper.pipeline.classifier import classify_website
 from gmaps_scraper.pipeline.deduplicator import Deduplicator, make_lead_id
 from gmaps_scraper.pipeline.scoring import calculate_score
 from gmaps_scraper.storage.database import LeadDatabase, export_leads
-from gmaps_scraper.zone import describe_zone, normalize_categories, run_params
+from gmaps_scraper.zone import RatingRange, ReviewRange, describe_zone, normalize_categories, run_params
 
 app = typer.Typer(add_completion=False, help="Motor de generación de leads desde Google Maps.")
 log = logging.getLogger("gmaps_scraper")
@@ -56,6 +56,7 @@ def build_lead(raw, query_category: str) -> LeadRecord:
         latitude=raw.latitude,
         longitude=raw.longitude,
         maps_url=raw.maps_url,
+        maps_profile=getattr(raw, "maps_profile", None),
     )
     lead.lead_score = calculate_score(lead)
     return lead
@@ -79,6 +80,10 @@ def scrape(
     step_km: float = typer.Option(GRID_STEP_KM, help="Separación entre puntos de la grilla (km)."),
     zoom: int = typer.Option(DEFAULT_ZOOM, help="Zoom de Maps para cada punto de la grilla."),
     limit: int = typer.Option(50, help="Máximo de resultados por búsqueda. 0 = sin límite."),
+    min_reviews: int = typer.Option(0, "--min-reviews", min=0, help="Solo negocios con al menos estas reseñas en Google."),
+    max_reviews: int = typer.Option(0, "--max-reviews", min=0, help="Solo negocios con hasta estas reseñas. 0 = sin tope."),
+    min_rating: float = typer.Option(0, "--min-rating", min=0, max=5, help="Solo negocios con al menos estas estrellas (ej. 3.5). 0 = sin mínimo."),
+    max_rating: float = typer.Option(0, "--max-rating", min=0, max=5, help="Solo negocios con hasta estas estrellas (ej. 4.5). 0 = sin tope."),
     reputation: bool = typer.Option(
         True, "--reputation/--no-reputation",
         help="Leer de cada negocio el histograma de estrellas, los temas y las reseñas visibles (suma ~3-5 s por negocio).",
@@ -124,6 +129,12 @@ def scrape(
     if not (location or lat is not None or bbox):
         raise typer.BadParameter("Indicá --location, --coord, --lat/--lon o --bbox")
 
+    if max_reviews and max_reviews < min_reviews:
+        raise typer.BadParameter("El máximo de reseñas no puede ser menor que el mínimo", param_hint="--max-reviews")
+    review_range = ReviewRange(min_reviews, max_reviews or None)
+    if min_rating and max_rating and max_rating < min_rating:
+        raise typer.BadParameter("El máximo de estrellas no puede ser menor que el mínimo", param_hint="--max-rating")
+    rating_range = RatingRange(min_rating or None, max_rating or None)
     category_list = _normalize_categories(categories)
     remaining_total = limit if limit > 0 else float("inf")
     saved = skipped = 0
@@ -142,7 +153,9 @@ def scrape(
                 run_id = db.create_run(
                     category_list, zone_label,
                     run_params(limit=limit, radius_km=radius_km, step_km=step_km, zoom=zoom,
-                               location=location, lat=lat, lon=lon, bbox=bbox),
+                               location=location, lat=lat, lon=lon, bbox=bbox,
+                               min_reviews=min_reviews, max_reviews=max_reviews or None,
+                               min_rating=min_rating or None, max_rating=max_rating or None),
                 )
             # La deduplicación es solo dentro de esta búsqueda: lo que ya está en Mis prospectos
             # igual se muestra (marcado como guardado).
@@ -199,9 +212,20 @@ def scrape(
                     log.info("[%d/%d] %s · %s", search_no, total_searches, category, url)
                     want = int(min(quota - saved_in_category, remaining_total - saved, MAX_FEED_RESULTS))
                     try:
-                        for raw in scrape_search(page, url, want, dedup.has_place, in_area, with_reputation=reputation):
+                        accept = None
+                        if review_range.active or rating_range.active:
+                            def accept(card):
+                                return review_range.accepts(card.reviews) and rating_range.accepts(card.rating)
+                        for raw in scrape_search(page, url, want, dedup.has_place, in_area, with_reputation=reputation,
+                                                 accept_card=accept):
                             if in_area and raw.latitude is not None and not in_area(raw.latitude, raw.longitude):
                                 log.info("Fuera de la zona, descartado: %s", raw.name)
+                                continue
+                            if review_range.active and not review_range.contains(raw.reviews_count):
+                                log.info("Fuera del rango de reseñas (%d), descartado: %s", raw.reviews_count, raw.name)
+                                continue
+                            if rating_range.active and not rating_range.contains(raw.rating):
+                                log.info("Fuera del rango de estrellas (%s), descartado: %s", raw.rating, raw.name)
                                 continue
                             lead = build_lead(raw, category)
                             record = lead.model_dump()

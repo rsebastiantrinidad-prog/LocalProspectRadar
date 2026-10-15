@@ -72,9 +72,24 @@ export function formFromSearch(search: Search, config: AppConfig | null): FormSt
     radiusKm: p.radius_km ?? 2, // 0 es válido: una sola búsqueda en el punto
     categories: isAll ? [] : search.categories,
     limit: p.limit ?? 50,
+    minReviews: p.min_reviews ?? 0,
+    maxReviews: p.max_reviews ?? null,
+    minRating: p.min_rating ?? null,
+    maxRating: p.max_rating ?? null,
     stepKm: p.step_km ?? 1.2,
     zoom: p.zoom ?? 15,
   };
+}
+
+/** Los rangos de reseñas y estrellas de una búsqueda, para mostrarlos ("60 a 250 reseñas · 3,5 a 4,5 ★").
+ * Vacío si no tuvo filtros. */
+export function reviewRangeText(p: { min_reviews?: number; max_reviews?: number | null; min_rating?: number | null; max_rating?: number | null }): string {
+  const min = p.min_reviews ?? 0, max = p.max_reviews ?? null;
+  const reviews = max != null ? (min ? `${min} a ${max} reseñas` : `hasta ${max} reseñas`) : min ? `${min} reseñas o más` : "";
+  const star = (n: number) => n.toLocaleString("es-AR");
+  const lo = p.min_rating ?? null, hi = p.max_rating ?? null;
+  const rating = lo != null && hi != null ? `${star(lo)} a ${star(hi)} ★` : lo != null ? `${star(lo)} ★ o más` : hi != null ? `hasta ${star(hi)} ★` : "";
+  return [reviews, rating].filter(Boolean).join(" · ");
 }
 
 // Borrador del formulario: "Repetir esta búsqueda" lo deja acá y la pantalla Buscar lo toma al abrirse.

@@ -95,3 +95,9 @@ def test_windows_line_endings_and_activity_cap():
     for i in range(300):
         p.feed(line(f"Rubro 'r{i}': {i} leads nuevos"))
     assert len(p.activity) == 200  # no crece sin límite en búsquedas largas
+
+
+def test_cards_out_of_the_requested_range_show_up_in_the_activity():
+    p = RunProgress()
+    events = feed_all(p, line("4 negocios fuera del rango pedido (reseñas o estrellas) descartados sin abrir su ficha", name=EXT))
+    assert [(e["kind"], e["text"]) for e in events] == [("outside", "4 negocios fuera del rango de reseñas o estrellas descartados")]

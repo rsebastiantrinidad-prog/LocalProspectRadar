@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 
-import { api, type Lead, type ProspectEvent, type ProspectNote, type ProspectStatus } from "../api";
+import { api, type InstagramState, type Lead, type ProspectEvent, type ProspectNote, type ProspectStatus } from "../api";
 import { Alert, Spinner } from "../components/ui";
 import { dateTime, num, pct } from "../format";
 import { WEB } from "../search/web";
+import { ScoreSection } from "./score";
 import { daysSince, STATUS_BY_KEY, STATUSES } from "./statuses";
 
 function errorText(e: unknown): string {
@@ -61,6 +62,7 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
   const [notes, setNotes] = useState<ProspectNote[] | null>(null);
   const [events, setEvents] = useState<ProspectEvent[] | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savingSignal, setSavingSignal] = useState(false);
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const status = lead.status ?? "pendiente";
 
@@ -119,6 +121,18 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
     }
   }
 
+  async function setInstagram(value: InstagramState | "") {
+    setSavingSignal(true);
+    setMessage(null);
+    try {
+      onSaved(await api.updateProspect(lead.id, { instagram: value }));
+    } catch (e) {
+      setMessage({ kind: "error", text: errorText(e) });
+    } finally {
+      setSavingSignal(false);
+    }
+  }
+
   async function remove() {
     if (!window.confirm(`¿Quitar "${lead.name}" de Mis prospectos? Sigue disponible en la búsqueda donde apareció.`)) return;
     try {
@@ -154,8 +168,10 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
             <div><span className="muted">Web</span><span className={`chip ${WEB[lead.website_type].chip}`}>{WEB[lead.website_type].label}</span></div>
             <div><span className="muted">Rating</span><span>{lead.rating != null ? `★ ${lead.rating.toLocaleString("es-AR")} (${num(lead.reviews_count)})` : "—"}</span></div>
             <div><span className="muted">% de quejas</span><span>{rep?.total ? pct(rep.negative_ratio) : "—"}</span></div>
-            <div><span className="muted">Puntaje</span><span>{lead.lead_score}</span></div>
+            <div><span className="muted">Teléfono</span><span>{lead.phone ?? "—"}</span></div>
           </div>
+
+          <ScoreSection lead={lead} onInstagram={setInstagram} saving={savingSignal} />
 
           <div className="field">
             <label htmlFor="p-status">Estado</label>

@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 
-import { api, type Lead, type WebsiteType } from "../api";
+import { api, type Lead, type Quadrant, type WebsiteType } from "../api";
 import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Card } from "../components/ui";
 import { num, pct, plural } from "../format";
+import { confidenceText, QUADRANT_ORDER, QUADRANTS, QuadrantChip, scoreTitle } from "../prospects/score";
 import { WEB, WEB_ORDER } from "./web";
 
 const COLUMNS: Column<Lead>[] = [
@@ -13,7 +14,9 @@ const COLUMNS: Column<Lead>[] = [
   { key: "rating", label: "Rating", value: (l) => l.rating, align: "right", firstDir: "desc" },
   { key: "complaints", label: "% quejas", value: (l) => (l.reputation?.total ? l.reputation.negative_ratio : null), align: "right", firstDir: "desc", title: "Reseñas de 1 y 2★ sobre el total" },
   { key: "recommend", label: "Recomiendan", value: (l) => (l.reputation?.total ? l.reputation.positive_ratio : null), align: "right", firstDir: "desc", title: "Reseñas de 4 y 5★ sobre el total" },
-  { key: "score", label: "Puntaje", value: (l) => l.lead_score, align: "right", firstDir: "desc", title: "Puntaje de prospecto (0 a 100): más alto = mejor oportunidad" },
+  { key: "priority", label: "Prioridad", value: (l) => l.prospect_score?.priority, align: "right", firstDir: "desc", title: "Necesidad × propensión (0 a 100): a quién llamar primero" },
+  { key: "need", label: "Necesidad", value: (l) => l.prospect_score?.need, align: "right", firstDir: "desc", title: "Cuánto margen de mejora digital tiene (sin web, Maps incompleto, quejas resolubles)" },
+  { key: "propensity", label: "Propensión", value: (l) => l.prospect_score?.propensity, align: "right", firstDir: "desc", title: "Qué tan probable es que compre (usa redes, responde reseñas, tiene movimiento, WhatsApp)" },
   { key: "distance", label: "Distancia", value: (l) => l.distance_km, align: "right" },
 ];
 
@@ -33,13 +36,17 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
   const [web, setWeb] = useState<WebsiteType | "all">("all");
   const [text, setText] = useState("");
   const [onlyComplaints, setOnlyComplaints] = useState(false);
+  const [quadrant, setQuadrant] = useState<Quadrant | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
-    for (const l of leads) c[l.website_type] = (c[l.website_type] ?? 0) + 1;
+    for (const l of leads) {
+      c[l.website_type] = (c[l.website_type] ?? 0) + 1;
+      if (l.prospect_score?.quadrant) c[l.prospect_score.quadrant] = (c[l.prospect_score.quadrant] ?? 0) + 1;
+    }
     return c;
   }, [leads]);
   const hasReputation = leads.some((l) => l.reputation?.total);
@@ -49,9 +56,10 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
     return leads
       .filter((l) => web === "all" || l.website_type === web)
       .filter((l) => !q || `${l.name} ${l.query_category} ${l.address ?? ""}`.toLowerCase().includes(q))
-      .filter((l) => !onlyComplaints || (l.reputation?.negative_ratio ?? 0) >= 0.15);
-  }, [leads, web, text, onlyComplaints]);
-  const { sorted: shown, sort, toggle: sortBy } = useSort(filtered, COLUMNS, { key: "score", dir: "desc" });
+      .filter((l) => !onlyComplaints || (l.reputation?.negative_ratio ?? 0) >= 0.15)
+      .filter((l) => !quadrant || l.prospect_score?.quadrant === quadrant);
+  }, [leads, web, text, onlyComplaints, quadrant]);
+  const { sorted: shown, sort, toggle: sortBy } = useSort(filtered, COLUMNS, { key: "priority", dir: "desc" });
 
   const selected = [...checked].filter((id) => leads.some((l) => l.id === id));
   const allShownChecked = shown.length > 0 && shown.every((l) => checked.has(l.id));
@@ -114,6 +122,12 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
             <span>Con 15% de quejas o más</span>
           </label>
         )}
+        {QUADRANT_ORDER.filter((k) => counts[k]).map((k) => (
+          <button key={k} className={`chip ${QUADRANTS[k].chip}${quadrant === k ? " selected" : ""}`} title={QUADRANTS[k].help}
+            onClick={() => setQuadrant(quadrant === k ? null : k)}>
+            {QUADRANTS[k].label} · {counts[k]}
+          </button>
+        ))}
         <span className="spacer" />
         <input className="input" style={{ width: 220 }} placeholder="Buscar por nombre…" value={text}
           onChange={(e) => setText(e.target.value)} aria-label="Buscar por nombre" />
@@ -167,7 +181,14 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
                     <td className="right nowrap num">{l.rating != null ? `★ ${l.rating.toLocaleString("es-AR")}` : "—"} <span className="faint">({num(l.reviews_count)})</span></td>
                     <td className={`right num${(rep?.negative_ratio ?? 0) >= 0.15 ? " text-orange" : ""}`}>{rep?.total ? pct(rep.negative_ratio) : "—"}</td>
                     <td className="right num">{rep?.total ? pct(rep.positive_ratio) : "—"}</td>
-                    <td className="right num"><strong>{l.lead_score}</strong></td>
+                    <td className="right nowrap" title={scoreTitle(l.prospect_score)}>
+                      <strong className="num">{l.prospect_score?.priority ?? "—"}</strong>
+                      <div><QuadrantChip score={l.prospect_score} /></div>
+                    </td>
+                    <td className={`right num${(l.prospect_score?.need_confidence ?? 0) < 0.55 ? " faint" : ""}`}
+                      title={l.prospect_score ? confidenceText(l.prospect_score.need_confidence) : undefined}>{l.prospect_score?.need ?? "—"}</td>
+                    <td className={`right num${(l.prospect_score?.propensity_confidence ?? 0) < 0.55 ? " faint" : ""}`}
+                      title={l.prospect_score ? confidenceText(l.prospect_score.propensity_confidence) : undefined}>{l.prospect_score?.propensity ?? "—"}</td>
                     <td className="right num nowrap">{l.distance_km != null ? `${l.distance_km.toLocaleString("es-AR", { maximumFractionDigits: 1 })} km` : "—"}</td>
                     <td>{l.maps_url && <a href={l.maps_url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Maps</a>}</td>
                   </tr>

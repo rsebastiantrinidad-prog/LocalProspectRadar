@@ -18,6 +18,10 @@ export interface Search {
 // Parámetros guardados de una búsqueda (sirven para redibujar su zona y repetirla).
 export interface SearchParams {
   limit?: number;
+  min_reviews?: number;           // rango de reseñas en Google (0 = sin mínimo)
+  max_reviews?: number | null;    // null = sin tope
+  min_rating?: number | null;     // estrellas (1 a 5); null = sin límite
+  max_rating?: number | null;
   radius_km?: number;
   step_km?: number;
   zoom?: number;
@@ -50,6 +54,26 @@ export interface Reputation {
 // Nota de un prospecto: queda en su historial con la fecha; si se corrige, también la fecha de edición.
 export interface ProspectNote { id: number; text: string; created_at: string; updated_at: string | null }
 
+// Puntaje de prospección: necesidad digital × propensión a comprar (ver gmaps_scraper/pipeline/prospect_score.py)
+export type Quadrant = "ideal" | "educar" | "mejora" | "descartar";
+export type InstagramState = "activo" | "poco_activo" | "no_tiene";
+
+export interface ScoreReason {
+  text: string;
+  effect: "+" | "-" | "?";   // suma, resta, sin dato (no cuenta)
+}
+
+export interface ProspectScore {
+  priority: number | null;
+  quadrant: Quadrant | null;
+  need: number | null;
+  need_confidence: number;      // 0 a 1: qué parte de las señales se conoce
+  need_reasons: ScoreReason[];
+  propensity: number | null;
+  propensity_confidence: number;
+  propensity_reasons: ScoreReason[];
+}
+
 export interface Lead {
   id: string;
   name: string;
@@ -68,6 +92,9 @@ export interface Lead {
   distance_km: number | null;
   saved?: boolean | null;
   reputation?: Reputation | null;
+  maps_profile?: Record<string, boolean> | null;
+  instagram?: InstagramState | null;       // revisado a mano
+  prospect_score?: ProspectScore | null;
   // solo en Mis prospectos
   status?: ProspectStatus;
   note?: string | null;            // la última nota
@@ -107,6 +134,10 @@ export interface SearchIn {
   categories: string[];
   zone: ZoneIn;
   limit: number;
+  min_reviews: number;
+  max_reviews: number | null;
+  min_rating: number | null;
+  max_rating: number | null;
   step_km: number;
   zoom: number;
   with_reputation: boolean;
@@ -430,7 +461,7 @@ export const api = {
   addNote: (id: string, text: string) => request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes`, post({ text })),
   editNote: (id: string, noteId: number, text: string) =>
     request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes/${noteId}`, { method: "PATCH", body: JSON.stringify({ text }) }),
-  updateProspect: (id: string, body: { status?: ProspectStatus; note?: string }) =>
+  updateProspect: (id: string, body: { status?: ProspectStatus; note?: string; instagram?: InstagramState | "" }) =>
     request<Lead>(`/api/prospects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
   prospectEvents: (id: string) => request<ProspectEvent[]>(`/api/prospects/${encodeURIComponent(id)}/events`),
   removeProspects: (ids: string[]) => request<{ removed: number }>("/api/prospects/remove", post({ ids })),

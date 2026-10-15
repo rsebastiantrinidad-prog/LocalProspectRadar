@@ -118,17 +118,20 @@ def create_app(
     public_fetch: Fetcher = http_get,
 ) -> FastAPI:
     db_path, log_dir, frontend_dir = Path(db_path), Path(log_dir), Path(frontend_dir)
-    runner = SearchRunner(db_path, Path(runs_dir), command_builder, stop_grace_s=stop_grace_s, poll_s=poll_s)
     deep_store = DeepStore(db_path.parent / DEEP_DB_PATH.name)  # junto a leads.db
+
+    def open_db() -> LeadDatabase:
+        # las quejas leídas en el análisis profundo alimentan el puntaje de prospección
+        return LeadDatabase(db_path, pains=deep_store.pain_signals)
+
+    runner = SearchRunner(db_path, Path(runs_dir), command_builder, stop_grace_s=stop_grace_s, poll_s=poll_s,
+                          open_db=open_db)
     # el análisis del sector releva sus negocios con el mismo buscador, en una base aparte (junto a leads.db)
     deep_engine = deep_engine_factory(deep_store, sector_db=db_path.parent / "sector.db", runs_dir=Path(runs_dir),
                                       command_builder=command_builder)
     deep_runner = DeepRunner(deep_store, deep_engine)
     # datos públicos para cruzar con el panel del sector: se descargan una vez y se guardan junto a leads.db
     public = PublicContext(PublicCache(db_path.parent / "public", public_fetch))
-
-    def open_db() -> LeadDatabase:
-        return LeadDatabase(db_path)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -420,6 +423,8 @@ def create_app(
         with open_db() as db:
             if not db.update_prospect(lead_id, status=body.status, note=body.note):
                 raise HTTPException(404, "Ese negocio no está en Mis prospectos")
+            if "instagram" in body.model_fields_set:  # cambia el puntaje de propensión
+                db.set_instagram(lead_id, body.instagram)
             return db.get_prospect(lead_id)
 
     @app.get("/api/prospects/{lead_id}/notes", response_model=list[NoteOut], tags=["prospectos"])

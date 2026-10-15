@@ -5,7 +5,7 @@ import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Card, Spinner } from "../components/ui";
 import type { Go } from "../App";
 import { dateTime, num } from "../format";
-import { categoriesText, errorText, SearchStatusChip } from "./shared";
+import { categoriesText, errorText, reviewRangeText, SearchStatusChip } from "./shared";
 
 const STATUS_ORDER = ["running", "done", "stopped", "error"];
 
@@ -73,6 +73,7 @@ export function SearchesPage({ go }: { go: Go }) {
                     <td className="nowrap">{dateTime(s.started_at)}</td>
                     <td>
                       <a href={`#/busquedas/${s.id}`} onClick={(e) => { e.preventDefault(); go("busquedas", s.id); }}>{s.zone}</a>
+                      {reviewRangeText(s.params) && <div className="small faint">{reviewRangeText(s.params)}</div>}
                     </td>
                     <td className="muted">{categoriesText(s.categories)}</td>
                     <td className="right num">{num(s.results_count)}</td>

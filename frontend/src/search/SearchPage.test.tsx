@@ -25,18 +25,23 @@ const CONFIG = {
   website_labels: { none: "Sin web", social_media: "Solo redes", aggregator: "Agregador", custom_domain: "Dominio propio" },
 };
 
+function score(priority: number, quadrant: "ideal" | "mejora", need: number, propensity: number) {
+  return { priority, quadrant, need, need_confidence: 0.45, need_reasons: [], propensity, propensity_confidence: 0.6, propensity_reasons: [] };
+}
+
 function lead(id: string, name: string, extra: Partial<Lead> = {}): Lead {
   return {
     id, name, query_category: "veterinarias", detected_category: "Veterinario", address: "Calle 1", phone: "351 111",
     raw_website: null, website_type: "none", rating: 4.1, reviews_count: 80, latitude: -31.41, longitude: -64.18,
-    maps_url: "https://maps.google.com/?cid=1", lead_score: 95, distance_km: 0.4, saved: false,
+    maps_url: "https://maps.google.com/?cid=1", lead_score: 95, distance_km: 0.4, saved: false, prospect_score: score(88, "ideal", 100, 77),
     reputation: { stars: { 1: 10, 2: 2, 3: 3, 4: 10, 5: 55 }, total: 80, negative_ratio: 0.15, positive_ratio: 0.81, topics: [], reviews: [] },
     ...extra,
   };
 }
 
 const SOL = lead("a", "Veterinaria Sol");
-const LUNA = lead("b", "Clínica Luna", { website_type: "custom_domain", raw_website: "https://clinicaluna.com.ar", lead_score: 40, reputation: null });
+const LUNA = lead("b", "Clínica Luna", { website_type: "custom_domain", raw_website: "https://clinicaluna.com.ar", lead_score: 40, reputation: null,
+  prospect_score: score(31, "mejora", 12, 80) });
 
 function search(status: Search["status"], extra: Partial<Search> = {}): Search {
   return {
@@ -98,12 +103,31 @@ describe("buscar negocios", () => {
     const lastPreview = calls.filter((c) => c.path === "/api/zone/preview").at(-1)!.body;
     expect(lastPreview).toEqual({ zone: { mode: "coord", coord: "-31.500000, -64.200000", shape: "circle", radius_km: 2 }, step_km: 1.2, categories: ["veterinarias"] });
 
+    // rango de reseñas: un máximo menor que el mínimo no deja buscar
+    await user.type(screen.getByLabelText("Reseñas desde"), "300");
+    await user.type(screen.getByLabelText("Reseñas hasta"), "250");
+    expect(screen.getByText("El máximo no puede ser menor que el mínimo.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Buscar negocios" })).toBeDisabled();
+    await user.clear(screen.getByLabelText("Reseñas desde"));
+    await user.type(screen.getByLabelText("Reseñas desde"), "60");
+
+    // rango de estrellas, con coma decimal; un máximo menor que el mínimo no deja buscar
+    await user.type(screen.getByLabelText("Estrellas desde"), "4,5");
+    await user.type(screen.getByLabelText("Estrellas hasta"), "3,5");
+    expect(screen.getByText("El máximo de estrellas no puede ser menor que el mínimo.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Buscar negocios" })).toBeDisabled();
+    await user.clear(screen.getByLabelText("Estrellas desde"));
+    await user.type(screen.getByLabelText("Estrellas desde"), "3,5");
+    await user.clear(screen.getByLabelText("Estrellas hasta"));
+    await user.type(screen.getByLabelText("Estrellas hasta"), "4.5");
+    expect(screen.getByLabelText("Estrellas desde")).toHaveValue("3,5");
+
     // 2. buscar (sin la validación nativa del navegador: con máximo 3 y flechitas de a 10 bloqueaba el envío)
     expect(screen.getByRole("button", { name: "Buscar negocios" }).closest("form")).toHaveAttribute("novalidate");
     await user.click(screen.getByRole("button", { name: "Buscar negocios" }));
     expect(calls.find((c) => c.method === "POST" && c.path === "/api/searches")?.body).toEqual({
       categories: ["veterinarias"], zone: { mode: "coord", coord: "-31.500000, -64.200000", shape: "circle", radius_km: 2 },
-      limit: 50, step_km: 1.2, zoom: 15, with_reputation: true, show_browser: false,
+      limit: 50, min_reviews: 60, max_reviews: 250, min_rating: 3.5, max_rating: 4.5, step_km: 1.2, zoom: 15, with_reputation: true, show_browser: false,
     });
     // los resultados viven en "Búsquedas": quedan guardados para consultarlos después
     await waitFor(() => expect(window.location.hash).toBe("#/busquedas/12"));
@@ -136,9 +160,17 @@ describe("buscar negocios", () => {
     expect(screen.queryByText("Clínica Luna", { selector: ".lead-name" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Todos · 2" }));
 
-    // orden por columna: por defecto puntaje de mayor a menor; clic en "Negocio" ordena por nombre
+    // por tipo de prospecto (necesidad × propensión)
+    await user.click(screen.getByRole("button", { name: "Venta de mejora · 1" }));
+    expect(screen.queryByText("Veterinaria Sol", { selector: ".lead-name" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Venta de mejora · 1" }));
+
+    // orden por columna: por defecto prioridad de mayor a menor; clic en "Negocio" ordena por nombre
     const names = () => [...document.querySelectorAll("tbody .lead-name")].map((n) => n.firstChild?.textContent);
-    expect(screen.getByRole("columnheader", { name: /Puntaje/ })).toHaveAttribute("aria-sort", "descending");
+    expect(screen.getByRole("columnheader", { name: /Prioridad/ })).toHaveAttribute("aria-sort", "descending");
+    await user.click(screen.getByRole("button", { name: /^Propensión/ }));
+    expect(names()).toEqual(["Clínica Luna", "Veterinaria Sol"]);
+    await user.click(screen.getByRole("button", { name: /^Prioridad/ }));
     expect(names()).toEqual(["Veterinaria Sol", "Clínica Luna"]);
     await user.click(screen.getByRole("button", { name: /^Negocio/ }));
     expect(names()).toEqual(["Clínica Luna", "Veterinaria Sol"]);

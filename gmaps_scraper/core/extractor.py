@@ -74,15 +74,26 @@ _PARSE_DETAIL_JS = """
     price_label: attr(priceEl, 'aria-label'),
     price_text: text(priceEl),
     unclaimed: /Reclamar esta empresa|Claim this business/i.test(bodyText),
+    // perfil de Maps: horarios cargados, pestaña "Acerca de" y enlaces de acción (reserva, pedido, menú)
+    labels: [...root.querySelectorAll('button[aria-label], a[aria-label]')].map(e => e.getAttribute('aria-label') || ''),
+    actions: [...root.querySelectorAll('[data-item-id^="action:"], [data-item-id="menu"]')]
+      .map(e => (e.getAttribute('data-item-id') || '') + ' ' + (e.getAttribute('aria-label') || text(e) || '')),
   };
 }
 """
 
+# Cada tarjeta de la lista ya muestra el rating y la cantidad de reseñas ("4,6 estrellas 152 opiniones"):
+# leerlo permite descartar negocios fuera del rango pedido sin abrir su ficha (que es lo lento).
 _READ_CARDS_JS = """
-(sel) => [...document.querySelectorAll(sel)].map(a => ({
-  name: a.getAttribute('aria-label') || '',
-  href: a.getAttribute('href') || '',
-}))
+(sel) => [...document.querySelectorAll(sel)].map(a => {
+  const box = a.parentElement;
+  const star = box && box.querySelector('span[role="img"][aria-label*="estrella" i], span[role="img"][aria-label*="star" i]');
+  return {
+    name: a.getAttribute('aria-label') || '',
+    href: a.getAttribute('href') || '',
+    rating_label: star ? star.getAttribute('aria-label') : null,
+  };
+})
 """
 
 
@@ -99,6 +110,8 @@ def set_stop_check(fn: Callable[[], bool]) -> None:
 class Card:
     name: str
     href: str
+    reviews: Optional[int] = None  # cantidad de reseñas que muestra la lista (None = no se pudo leer)
+    rating: Optional[float] = None  # estrellas que muestra la lista
 
 
 @dataclass
@@ -116,11 +129,35 @@ class RawPlace:
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     reputation: Optional[Reputation] = None
+    maps_profile: Optional[dict] = None
 
 
 # ---------------------------------------------------------------------------
 # Parseo de texto (funciones puras, testeables sin navegador)
 # ---------------------------------------------------------------------------
+
+_HOURS_RE = re.compile(r"horario de atenci[oó]n|opening hours|\bhours\b", re.IGNORECASE)
+_BOOKING_RE = re.compile(r"reserva|turno|\bbook|appointment|\bcita", re.IGNORECASE)
+_ORDER_RE = re.compile(r"pedido|pedir|\border|delivery", re.IGNORECASE)
+_MENU_RE = re.compile(r"\bmen[uú]\b|^menu ", re.IGNORECASE)
+
+
+def parse_maps_profile(data: dict) -> Optional[dict]:
+    """Qué tan completo está el perfil de Maps, con lo que ve un visitante sin sesión (verificado en vivo):
+    horarios (cada día dice "Copiar el horario de atención"), pestaña "Acerca de" y enlaces de reserva, pedido o menú.
+    Si la ficha no trajo etiquetas (página rara), None: no se sabe."""
+    labels = [label for label in (data.get("labels") or []) if label]
+    if not labels:
+        return None
+    actions = [a for a in (data.get("actions") or []) if a and a.strip()]
+    action_text = " | ".join(actions + [label for label in labels if "vínculo" in label.lower() or "link" in label.lower()])
+    return {
+        "hours": any(_HOURS_RE.search(label) for label in labels),
+        "about": any(label.lower().startswith(("acerca de", "about")) for label in labels),
+        "booking": bool(_BOOKING_RE.search(action_text)),
+        "order": bool(_ORDER_RE.search(action_text)),
+        "menu": bool(_MENU_RE.search(action_text)) or any(a.startswith("menu") for a in actions),
+    }
 
 def _clean(value: Optional[str]) -> Optional[str]:
     if not value:
@@ -179,6 +216,19 @@ def parse_reviews(label: Optional[str], summary: Optional[str]) -> int:
     return 0
 
 
+_CARD_REVIEWS_RE = re.compile(r"(\d[\d.,\s\u00a0]*)\s*(?:opini|reseñ|review)", re.IGNORECASE)
+
+
+def parse_card_reviews(label: Optional[str]) -> Optional[int]:
+    """Cantidad de reseñas en la etiqueta de una tarjeta de la lista ("4,6 estrellas 1.234 opiniones").
+    No sirve juntar todos los dígitos (daría 461234): se toma el número que precede a "opiniones"/"reseñas"."""
+    match = _CARD_REVIEWS_RE.search(label or "")
+    if not match:
+        return None
+    digits = re.sub(r"\D", "", match.group(1))
+    return int(digits) if digits else None
+
+
 def parse_price(label: Optional[str], text: Optional[str]) -> Optional[str]:
     text = _clean(text)
     if text and "$" in text:
@@ -215,6 +265,7 @@ def build_raw_place(data: dict, maps_url: str, fallback_name: str = "", page_url
         is_claimed=not data.get("unclaimed", False),
         latitude=lat,
         longitude=lon,
+        maps_profile=parse_maps_profile(data),
     )
 
 
@@ -314,7 +365,9 @@ def _read_cards(page: Page) -> list[Card]:
         href = item["href"]
         if href and href not in seen:
             seen.add(href)
-            cards.append(Card(name=item["name"], href=href))
+            label = item.get("rating_label")
+            cards.append(Card(name=item["name"], href=href, reviews=parse_card_reviews(label),
+                              rating=parse_rating(label, None) if label else None))
     return cards
 
 
@@ -330,9 +383,11 @@ def card_in_area(card: Card, in_area: Optional[AreaFilter]) -> bool:
 
 
 def collect_new_cards(
-    page: Page, want: int, is_known: Callable[[str], bool], in_area: Optional[AreaFilter] = None
+    page: Page, want: int, is_known: Callable[[str], bool], in_area: Optional[AreaFilter] = None,
+    accept: Optional[Callable[[Card], bool]] = None,
 ) -> list[Card]:
-    """Scrollea hasta reunir `want` tarjetas no vistas y dentro de la zona (o hasta agotar la lista).
+    """Scrollea hasta reunir `want` tarjetas no vistas, dentro de la zona y aceptadas por `accept` (por ejemplo,
+    en el rango de reseñas pedido), o hasta agotar la lista.
 
     Maps completa la lista con negocios fuera del mapa visible cuando hay pocos cerca, por eso
     las tarjetas fuera de la zona se descartan antes de abrirlas.
@@ -342,11 +397,14 @@ def collect_new_cards(
         total, exhausted = scroll_feed(page, target)
         fresh = [c for c in _read_cards(page) if not is_known(c.href)]
         inside = [c for c in fresh if card_in_area(c, in_area)]
-        if len(inside) >= want or exhausted or target >= MAX_FEED_RESULTS:
+        wanted = [c for c in inside if accept is None or accept(c)]
+        if len(wanted) >= want or exhausted or target >= MAX_FEED_RESULTS:
             if outside := len(fresh) - len(inside):
                 log.info("%d negocios fuera de la zona descartados", outside)
-            return inside[:want]
-        target = min(MAX_FEED_RESULTS, total + (want - len(inside)))
+            if off_range := len(inside) - len(wanted):
+                log.info("%d negocios fuera del rango pedido (reseñas o estrellas) descartados sin abrir su ficha", off_range)
+            return wanted[:want]
+        target = min(MAX_FEED_RESULTS, total + (want - len(wanted)))
 
 
 def _wait_for_detail(page: Page, card: Card) -> None:
@@ -436,7 +494,7 @@ def open_card(page: Page, card: Card, with_reputation: bool = False) -> Optional
 
 def scrape_search(
     page: Page, url: str, want: int, is_known: Callable[[str], bool], in_area: Optional[AreaFilter] = None,
-    with_reputation: bool = False,
+    with_reputation: bool = False, accept_card: Optional[Callable[[Card], bool]] = None,
 ) -> Iterator[RawPlace]:
     """Abre una URL de búsqueda y va emitiendo los lugares nuevos (y dentro de la zona) que encuentra."""
     kind = open_search(page, url)
@@ -451,7 +509,7 @@ def scrape_search(
             yield place
         return
 
-    cards = collect_new_cards(page, want, is_known, in_area)
+    cards = collect_new_cards(page, want, is_known, in_area, accept_card)
     log.info("%d tarjetas nuevas para procesar", len(cards))
     for i, card in enumerate(cards, start=1):
         if _should_stop():

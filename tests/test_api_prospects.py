@@ -99,3 +99,28 @@ def test_prospect_export_includes_status_and_note(make_client):
     df = pd.read_csv(io.BytesIO(data))
     row = df[df["id"] == ids[0]].iloc[0]
     assert row["status"] == "cerrado" and row["note"] == "Cliente nuevo"
+
+
+def test_results_and_prospects_carry_the_prospect_score(make_client):
+    client, run_id, ids = saved_prospects(make_client)
+    result = client.get(f"/api/searches/{run_id}/results").json()[0]
+    score = result["prospect_score"]
+    assert score["quadrant"] in ("ideal", "educar", "mejora", "descartar")
+    assert 0 <= score["priority"] <= 100 and score["need_reasons"] and score["propensity_reasons"]
+    assert all(r["effect"] in "+-?" for r in score["propensity_reasons"])
+    assert client.get("/api/prospects").json()[0]["prospect_score"]["priority"] is not None
+
+
+def test_instagram_check_changes_propensity_and_can_be_cleared(make_client):
+    client, _, ids = saved_prospects(make_client)
+    lead = ids[0]
+    before = client.patch(f"/api/prospects/{lead}", json={}).json()
+    assert before["instagram"] is None
+    missing = client.patch(f"/api/prospects/{lead}", json={"instagram": "no_tiene"}).json()
+    active = client.patch(f"/api/prospects/{lead}", json={"instagram": "activo"}).json()
+    assert active["instagram"] == "activo"
+    assert active["prospect_score"]["propensity"] > missing["prospect_score"]["propensity"]
+    noted = client.patch(f"/api/prospects/{lead}", json={"note": "Lo vi en Instagram"}).json()
+    assert noted["instagram"] == "activo", "sin el campo, no cambia"
+    assert client.patch(f"/api/prospects/{lead}", json={"instagram": ""}).json()["instagram"] is None
+    assert client.patch(f"/api/prospects/{lead}", json={"instagram": "muchisimo"}).status_code == 422

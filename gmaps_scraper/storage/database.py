@@ -14,15 +14,21 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Iterable, Optional, Union
+from typing import BinaryIO, Callable, Iterable, Optional, Union
 
 from gmaps_scraper.models import LeadRecord, Reputation, SampleReview, WebsiteType
+from gmaps_scraper.pipeline.prospect_score import INSTAGRAM_STATES, score_prospect
+
+# Quejas leídas por negocio (del análisis profundo): {id: {"analyzed", "solvable", "info", "replied"}}.
+PainsProvider = Callable[[list[str]], dict[str, dict]]
 
 COLUMNS = (
     "id", "name", "query_category", "detected_category", "address", "phone",
     "raw_website", "website_type", "rating", "reviews_count", "price_level",
-    "is_claimed", "latitude", "longitude", "maps_url", "lead_score", "scraped_at",
+    "is_claimed", "latitude", "longitude", "maps_url", "lead_score", "scraped_at", "maps_profile",
 )
+# Columnas que se agregaron después: las bases viejas se actualizan solas al abrirse.
+_ADDED_COLUMNS = {"maps_profile": "TEXT"}
 
 _LEAD_COLUMNS_SQL = """
     name              TEXT NOT NULL,
@@ -40,7 +46,8 @@ _LEAD_COLUMNS_SQL = """
     longitude         REAL,
     maps_url          TEXT,
     lead_score        INTEGER NOT NULL DEFAULT 0,
-    scraped_at        TEXT NOT NULL
+    scraped_at        TEXT NOT NULL,
+    maps_profile      TEXT                    -- JSON: perfil de Maps (horarios, "Acerca de", reserva, pedido, menú)
 """
 
 SCHEMA = f"""
@@ -97,6 +104,13 @@ CREATE TABLE IF NOT EXISTS prospect_notes (
 );
 CREATE INDEX IF NOT EXISTS idx_prospect_notes_id ON prospect_notes (id);
 
+-- Señales que se cargan a mano (lo que no se puede leer solo), por negocio: hoy, si su Instagram está activo.
+CREATE TABLE IF NOT EXISTS manual_signals (
+    id         TEXT PRIMARY KEY,
+    instagram  TEXT,                          -- activo | poco_activo | no_tiene (NULL = sin revisar)
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS reputation (
     id         TEXT PRIMARY KEY,
     stars      TEXT NOT NULL,                 -- JSON: cantidad de reseñas por estrella (1 a 5)
@@ -123,6 +137,7 @@ def _lead_row(lead: LeadRecord) -> dict:
     data["website_type"] = lead.website_type.value
     data["is_claimed"] = int(lead.is_claimed)
     data["scraped_at"] = lead.scraped_at.isoformat()
+    data["maps_profile"] = json.dumps(lead.maps_profile) if lead.maps_profile is not None else None
     return {c: data[c] for c in COLUMNS}
 
 
@@ -138,18 +153,33 @@ def _clean_rows(rows: Iterable[sqlite3.Row]) -> list[dict]:
     out = [dict(r) for r in rows]
     for r in out:
         r["is_claimed"] = bool(r["is_claimed"])
+        if isinstance(r.get("maps_profile"), str):
+            try:
+                r["maps_profile"] = json.loads(r["maps_profile"])
+            except ValueError:
+                r["maps_profile"] = None
     return out
 
 
 class LeadDatabase:
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, pains: Optional[PainsProvider] = None) -> None:
         self.path = Path(path)
+        self.pains = pains  # sin esto, el puntaje se calcula sin las quejas leídas (menos confianza)
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), timeout=15)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._add_missing_columns()
         self._migrate_notes()
+
+    def _add_missing_columns(self) -> None:
+        for table in ("leads", "run_results"):
+            have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for column, kind in _ADDED_COLUMNS.items():
+                if column not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        self.conn.commit()
 
     def _migrate_notes(self) -> None:
         """Antes había una sola nota por prospecto (en prospect_status): pasa a ser la primera del historial."""
@@ -223,11 +253,11 @@ class LeadDatabase:
         if limit:
             sql += " LIMIT ?"
             params.append(limit)
-        return self._attach_status(self._attach_reputation(_clean_rows(self.conn.execute(sql, params))))
+        return self._attach_status(self._enrich(_clean_rows(self.conn.execute(sql, params))))
 
     def get_prospect(self, lead_id: str) -> Optional[dict]:
         rows = _clean_rows(self.conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)))
-        return self._attach_status(self._attach_reputation(rows))[0] if rows else None
+        return self._attach_status(self._enrich(rows))[0] if rows else None
 
     # ------------------------------------------------------------------ Seguimiento de prospectos
 
@@ -322,6 +352,32 @@ class LeadDatabase:
         return [dict(r) for r in self.conn.execute(
             "SELECT status, detail, at FROM prospect_events WHERE id = ? ORDER BY seq DESC", (lead_id,))]
 
+    # ------------------------------------------------------------------ Señales cargadas a mano
+
+    def manual_signals(self, ids: Iterable[str]) -> dict[str, dict]:
+        ids = list(dict.fromkeys(ids))
+        out: dict[str, dict] = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            out.update({r["id"]: {"instagram": r["instagram"]} for r in self.conn.execute(
+                f"SELECT * FROM manual_signals WHERE id IN ({', '.join('?' for _ in chunk)})", chunk)})
+        return out
+
+    def set_instagram(self, lead_id: str, value: Optional[str]) -> None:
+        """Lo que se vio a mano en su Instagram (activo | poco_activo | no_tiene). None o vacío = sin revisar.
+        Va por id de negocio, no de prospecto: sirve también para los resultados de una búsqueda."""
+        value = value or None
+        if value is not None and value not in INSTAGRAM_STATES:
+            raise ValueError(f"Valor de Instagram desconocido: '{value}'")
+        with self.conn:
+            if value is None:
+                self.conn.execute("DELETE FROM manual_signals WHERE id = ?", (lead_id,))
+            else:
+                self.conn.execute(
+                    """INSERT INTO manual_signals (id, instagram, updated_at) VALUES (?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET instagram = excluded.instagram, updated_at = excluded.updated_at""",
+                    (lead_id, value, _now()))
+
     def stats(self) -> dict:
         total, avg = self.conn.execute(
             "SELECT COUNT(*), COALESCE(AVG(lead_score), 0) FROM leads"
@@ -370,6 +426,24 @@ class LeadDatabase:
         for r in rows:
             rep = reps.get(r["id"])
             r["reputation"] = rep.to_public() if rep else None
+        return rows
+
+    def _enrich(self, rows: list[dict]) -> list[dict]:
+        """Reputación, señales cargadas a mano y el puntaje de prospección (`prospect_score`) de cada fila."""
+        self._attach_reputation(rows)
+        if not rows:
+            return rows
+        ids = [r["id"] for r in rows]
+        manual = self.manual_signals(ids)
+        pains: dict[str, dict] = {}
+        if self.pains is not None:
+            try:
+                pains = self.pains(ids)
+            except Exception:  # sin las quejas leídas el puntaje sale igual, con menos confianza
+                pains = {}
+        for r in rows:
+            r["instagram"] = (manual.get(r["id"]) or {}).get("instagram")
+            r["prospect_score"] = score_prospect(r, r.get("reputation"), pains.get(r["id"]), r["instagram"])
         return rows
 
     # ------------------------------------------------------------------ Búsquedas y resultados
@@ -457,7 +531,7 @@ class LeadDatabase:
         ))
         for r in rows:
             r["saved"] = bool(r["saved"])
-        return self._attach_reputation(rows)
+        return self._enrich(rows)
 
     def new_run_results(self, run_id: int, after_rowid: int = 0) -> list[dict]:
         """Resultados agregados a una búsqueda después de `after_rowid` (para el progreso en vivo).
@@ -472,7 +546,7 @@ class LeadDatabase:
         ))
         for r in rows:
             r["saved"] = bool(r["saved"])
-        return self._attach_reputation(rows)
+        return self._enrich(rows)
 
     def save_results(self, run_id: int, ids: Iterable[str]) -> int:
         """Copia resultados seleccionados de una búsqueda a Mis prospectos."""
@@ -488,7 +562,7 @@ class LeadDatabase:
     def save_rows(self, rows: list[dict], detail: str) -> int:
         """Copia negocios (filas con las columnas de un resultado) a Mis prospectos. Los nuevos arrancan
         "pendiente" con `detail` en su historial; los que ya estaban solo actualizan sus datos."""
-        data = [{c: r.get(c) for c in COLUMNS} for r in rows]
+        data = [{c: (json.dumps(r.get(c)) if isinstance(r.get(c), dict) else r.get(c)) for c in COLUMNS} for r in rows]
         if not data:
             return 0
         before = self.saved_ids()
@@ -510,7 +584,14 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
     import pandas as pd
 
     extra = [c for c in ("distance_km", "status", "note", "note_at") if rows and c in rows[0]]
-    df = pd.DataFrame(rows, columns=list(COLUMNS) + extra)
+    df = pd.DataFrame(rows, columns=[c for c in COLUMNS if c != "maps_profile"] + extra)
+    if rows and any(r.get("prospect_score") for r in rows):
+        scores = [r.get("prospect_score") or {} for r in rows]
+        df.insert(df.columns.get_loc("lead_score") + 1, "prioridad", [s.get("priority") for s in scores])
+        df.insert(df.columns.get_loc("prioridad") + 1, "necesidad", [s.get("need") for s in scores])
+        df.insert(df.columns.get_loc("necesidad") + 1, "propension", [s.get("propensity") for s in scores])
+        df.insert(df.columns.get_loc("propension") + 1, "cuadrante", [s.get("quadrant") for s in scores])
+        df["instagram"] = [r.get("instagram") for r in rows]
     if rows and any(r.get("reputation") for r in rows):
         for stars in range(1, 6):
             df[f"resenas_{stars}_estrellas"] = [(r.get("reputation") or {}).get("stars", {}).get(str(stars)) for r in rows]

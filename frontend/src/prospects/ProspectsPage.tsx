@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
 
-import { api, type Lead, type ProspectStatus } from "../api";
+import { api, type Lead, type ProspectStatus, type Quadrant } from "../api";
 import type { Go } from "../App";
 import { Alert, Spinner } from "../components/ui";
 import { num, pct } from "../format";
 import { WEB } from "../search/web";
 import { ProspectDrawer } from "./ProspectDrawer";
+import { QUADRANT_ORDER, QUADRANTS, QuadrantChip } from "./score";
 import { daysSince, STATUSES } from "./statuses";
 
 function errorText(e: unknown): string {
@@ -20,6 +21,7 @@ function Card({ lead, onOpen, onDragStart }: { lead: Lead; onOpen: () => void; o
       <span className="kanban-card-title">{lead.name}</span>
       <span className="small faint">{lead.detected_category ?? lead.query_category}</span>
       <span className="row wrap" style={{ gap: 6 }}>
+        <QuadrantChip score={lead.prospect_score} withPriority />
         <span className={`chip ${WEB[lead.website_type].chip}`}>{WEB[lead.website_type].label}</span>
         {rep?.total ? <span className={`chip${(rep.negative_ratio ?? 0) >= 0.15 ? " orange" : ""}`}>{pct(rep.negative_ratio)} quejas</span> : null}
       </span>
@@ -44,6 +46,7 @@ export function ProspectsPage({ go }: { go: Go }) {
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [category, setCategory] = useState("");
+  const [quadrant, setQuadrant] = useState<Quadrant | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<ProspectStatus | null>(null);
 
@@ -55,8 +58,16 @@ export function ProspectsPage({ go }: { go: Go }) {
   const shown = useMemo(() => {
     const q = text.trim().toLowerCase();
     return (leads ?? []).filter((l) => (!category || l.query_category === category)
-      && (!q || `${l.name} ${l.phone ?? ""} ${l.note ?? ""} ${l.address ?? ""}`.toLowerCase().includes(q)));
-  }, [leads, text, category]);
+      && (!quadrant || l.prospect_score?.quadrant === quadrant)
+      && (!q || `${l.name} ${l.phone ?? ""} ${l.note ?? ""} ${l.address ?? ""}`.toLowerCase().includes(q)))
+      // en cada columna, primero los de más prioridad
+      .sort((a, b) => (b.prospect_score?.priority ?? -1) - (a.prospect_score?.priority ?? -1));
+  }, [leads, text, category, quadrant]);
+  const quadrantCounts = useMemo(() => {
+    const c: Partial<Record<Quadrant, number>> = {};
+    for (const l of leads ?? []) if (l.prospect_score?.quadrant) c[l.prospect_score.quadrant] = (c[l.prospect_score.quadrant] ?? 0) + 1;
+    return c;
+  }, [leads]);
 
   const replace = useCallback((lead: Lead) => setLeads((prev) => prev?.map((l) => (l.id === lead.id ? lead : l)) ?? prev), []);
 
@@ -115,6 +126,12 @@ export function ProspectsPage({ go }: { go: Go }) {
                 {categories.map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
             )}
+            {QUADRANT_ORDER.filter((k) => quadrantCounts[k]).map((k) => (
+              <button key={k} className={`chip ${QUADRANTS[k].chip}${quadrant === k ? " selected" : ""}`} title={QUADRANTS[k].help}
+                onClick={() => setQuadrant(quadrant === k ? null : k)}>
+                {QUADRANTS[k].label} · {quadrantCounts[k]}
+              </button>
+            ))}
             <span className="spacer" />
             <span className="small muted">{num(shown.length)} de {num(leads.length)} prospectos</span>
           </div>

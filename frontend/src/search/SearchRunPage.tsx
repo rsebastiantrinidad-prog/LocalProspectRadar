@@ -7,7 +7,7 @@ import { dateTime, num } from "../format";
 import { LiveProgress } from "./LiveProgress";
 import { MapView, type MapMarker } from "./MapView";
 import { ResultsTable } from "./ResultsTable";
-import { categoriesText, errorText, formFromSearch, Legend, popupFor, SearchStatusChip, setDraft } from "./shared";
+import { categoriesText, errorText, formFromSearch, Legend, popupFor, reviewRangeText, SearchStatusChip, setDraft } from "./shared";
 import { useSearchRun } from "./useSearchRun";
 import { hasPosition, WEB, zoneFromParams } from "./web";
 
@@ -32,7 +32,7 @@ function Summary({ search, results, config, go }: { search: Search; results: Lea
   }
 
   return (
-    <Card title={`Búsqueda #${search.id}`} subtitle={search.zone}>
+    <Card title={`Búsqueda #${search.id}`} subtitle={[search.zone, reviewRangeText(search.params)].filter(Boolean).join(" · ")}>
       <div className="stack" style={{ gap: 12 }}>
         <div className="row wrap small">
           <SearchStatusChip status={search.status} />

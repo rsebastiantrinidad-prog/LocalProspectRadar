@@ -19,6 +19,7 @@ LOADING_RE = re.compile(r"^Cargando resultados: (\d+) tarjetas")
 CARDS_RE = re.compile(r"^(\d+) tarjetas nuevas para procesar")
 CARD_RE = re.compile(r"^Abriendo ficha (\d+)/(\d+): (.*)$")
 OUTSIDE_RE = re.compile(r"^(\d+) negocios fuera de la zona descartados")
+OFF_RANGE_RE = re.compile(r"^(\d+) negocios fuera del rango pedido")
 ZONE_RE = re.compile(r"^Filtro de zona: (.*)$")
 SAVED_RE = re.compile(r"\+ (.+?)\s+score=\s*(\d+)\s+web=(\S+)\s+reseñas=(\d+)")
 CATEGORY_DONE_RE = re.compile(r"^Rubro '(.+)': (\d+) leads nuevos")
@@ -87,6 +88,8 @@ class RunProgress:
             return None
         if g := OUTSIDE_RE.match(msg):
             return event("outside", f"{g.group(1)} negocios fuera de la zona descartados", count=int(g.group(1)))
+        if g := OFF_RANGE_RE.match(msg):
+            return event("outside", f"{g.group(1)} negocios fuera del rango de reseñas o estrellas descartados", count=int(g.group(1)))
         if g := CARDS_RE.match(msg):
             self.cards_total = int(g.group(1))
             self.cards_current = 0

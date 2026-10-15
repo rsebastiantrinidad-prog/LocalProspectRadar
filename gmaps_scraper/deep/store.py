@@ -284,6 +284,34 @@ class DeepStore:
             rows = [r for r in rows if r["lead_id"] in wanted]
         return rows
 
+    def pain_signals(self, lead_ids: Iterable[str], version: Optional[str] = None) -> dict[str, dict]:
+        """Por negocio, lo que dicen sus reseñas negativas leídas (para el puntaje de prospección): cuántas se
+        analizaron, cuántas tienen un dolor que se resuelve con tecnología, cuántas hablan de información mal
+        cargada (horarios, abierto/cerrado, dirección) y a cuántas respondió el dueño."""
+        from gmaps_scraper.deep.taxonomy import PROMPT_VERSION, SOLVABLE_THEMES, THEME_BY_CODE
+        from gmaps_scraper.pipeline.prospect_score import is_info_label
+
+        ids = list(dict.fromkeys(lead_ids))
+        reviews: dict[str, dict[str, dict]] = {}
+        with self._conn() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                for r in conn.execute(
+                        f"""SELECT r.lead_id, r.review_id, r.owner_replied, p.theme, p.label
+                            FROM analyses a JOIN reviews r ON r.review_id = a.review_id
+                            LEFT JOIN problems p ON p.review_id = a.review_id
+                            WHERE a.version = ? AND r.lead_id IN ({', '.join('?' for _ in chunk)})""",
+                        [version or PROMPT_VERSION, *chunk]):
+                    review = reviews.setdefault(r["lead_id"], {}).setdefault(
+                        r["review_id"], {"replied": bool(r["owner_replied"]), "solvable": False, "info": False})
+                    if r["theme"] is not None:
+                        theme = THEME_BY_CODE.get(r["theme"])
+                        review["solvable"] |= bool(theme and theme.key in SOLVABLE_THEMES)
+                        review["info"] |= is_info_label(r["label"])
+        return {lead_id: {"analyzed": len(rs), "solvable": sum(r["solvable"] for r in rs.values()),
+                          "info": sum(r["info"] for r in rs.values()), "replied": sum(r["replied"] for r in rs.values())}
+                for lead_id, rs in reviews.items()}
+
     # ------------------------------------------------------------------ unificación de etiquetas
 
     def label_groups(self, sector: str) -> dict[tuple[int, str], str]:

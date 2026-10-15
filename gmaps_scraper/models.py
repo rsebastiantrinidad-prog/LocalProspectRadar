@@ -29,6 +29,8 @@ class LeadRecord(BaseModel):
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     maps_url: Optional[str] = None
+    # qué tan completo está el perfil de Maps: {"hours", "about", "booking", "order", "menu"} (None = no se leyó)
+    maps_profile: Optional[dict] = None
     lead_score: int = Field(default=0, ge=0, le=100)
     scraped_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

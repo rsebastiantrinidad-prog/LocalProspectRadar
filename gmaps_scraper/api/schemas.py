@@ -71,6 +71,10 @@ class SearchIn(BaseModel):
     )
     zone: ZoneIn
     limit: int = Field(50, ge=0, le=5000, description="Máximo de resultados de la búsqueda. 0 = sin límite.")
+    min_reviews: int = Field(0, ge=0, le=1_000_000, description="Solo negocios con al menos estas reseñas en Google.")
+    max_reviews: Optional[int] = Field(None, ge=1, le=1_000_000, description="Solo negocios con hasta estas reseñas. Vacío = sin tope.")
+    min_rating: Optional[float] = Field(None, ge=1, le=5, description="Solo negocios con al menos estas estrellas (ej. 3.5).")
+    max_rating: Optional[float] = Field(None, ge=1, le=5, description="Solo negocios con hasta estas estrellas (ej. 4.5).")
     step_km: float = Field(GRID_STEP_KM, ge=0.3, le=5, description="Separación entre puntos de la grilla.")
     zoom: int = Field(DEFAULT_ZOOM, ge=12, le=18)
     with_reputation: bool = Field(
@@ -78,6 +82,14 @@ class SearchIn(BaseModel):
     )
     show_browser: bool = False
     verbose: bool = False
+
+    @model_validator(mode="after")
+    def _check_reviews(self) -> "SearchIn":
+        if self.max_reviews is not None and self.max_reviews < self.min_reviews:
+            raise ValueError("El máximo de reseñas no puede ser menor que el mínimo.")
+        if self.min_rating is not None and self.max_rating is not None and self.max_rating < self.min_rating:
+            raise ValueError("El máximo de estrellas no puede ser menor que el mínimo.")
+        return self
 
     def resolved_categories(self) -> list[str]:
         return normalize_categories(self.categories)
@@ -99,7 +111,8 @@ class SearchIn(BaseModel):
         params = run_params(
             limit=self.limit, radius_km=0.0 if self.zone.is_square else self.zone.radius_km, step_km=self.step_km,
             zoom=self.zoom, location=self.zone.location, lat=c.lat if c else None, lon=c.lon if c else None,
-            bbox=self._bbox_text(),
+            bbox=self._bbox_text(), min_reviews=self.min_reviews, max_reviews=self.max_reviews,
+            min_rating=self.min_rating, max_rating=self.max_rating,
         )
         params.update(shape=self.zone.shape if self.zone.mode == "coord" else None, side_km=self.zone.side_km)
         return params
@@ -121,6 +134,14 @@ class SearchIn(BaseModel):
             args += ["--lat", repr(c.lat), "--lon", repr(c.lon)]
         else:
             args += ["--bbox", self._bbox_text() or ""]
+        if self.min_reviews:
+            args += ["--min-reviews", str(self.min_reviews)]
+        if self.max_reviews:
+            args += ["--max-reviews", str(self.max_reviews)]
+        if self.min_rating:
+            args += ["--min-rating", f"{self.min_rating:g}"]
+        if self.max_rating:
+            args += ["--max-rating", f"{self.max_rating:g}"]
         if not self.with_reputation:
             args.append("--no-reputation")
         if self.show_browser:
@@ -171,6 +192,24 @@ class ReputationOut(BaseModel):
     reviews: list[SampleReviewOut] = []
 
 
+class ScoreReasonOut(BaseModel):
+    text: str
+    effect: Literal["+", "-", "?"] = Field(..., description="+ suma, - resta, ? sin dato (no cuenta)")
+
+
+class ProspectScoreOut(BaseModel):
+    """Necesidad digital y propensión a comprar (0-100), cada una con su confianza (qué parte de las señales
+    se conoce) y su "por qué". Prioridad = media geométrica de las dos."""
+    priority: Optional[int] = None
+    quadrant: Optional[Literal["ideal", "educar", "mejora", "descartar"]] = None
+    need: Optional[int] = None
+    need_confidence: float = 0
+    need_reasons: list[ScoreReasonOut] = []
+    propensity: Optional[int] = None
+    propensity_confidence: float = 0
+    propensity_reasons: list[ScoreReasonOut] = []
+
+
 class LeadOut(BaseModel):
     id: str
     name: str
@@ -189,6 +228,9 @@ class LeadOut(BaseModel):
     maps_url: Optional[str] = None
     lead_score: int = 0
     scraped_at: str
+    maps_profile: Optional[dict[str, bool]] = Field(None, description="Perfil de Maps: horarios, Acerca de, reserva, pedido, menú.")
+    instagram: Optional[Literal["activo", "poco_activo", "no_tiene"]] = Field(None, description="Revisado a mano.")
+    prospect_score: Optional[ProspectScoreOut] = None
     distance_km: Optional[float] = None
     saved: Optional[bool] = Field(None, description="Solo en resultados: ya está en Mis prospectos.")
     reputation: Optional[ReputationOut] = None
@@ -205,6 +247,8 @@ ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rec
 class ProspectUpdateIn(BaseModel):
     status: Optional[ProspectStatus] = None
     note: Optional[str] = Field(None, max_length=4000, description="Si viene con texto, se suma al historial de notas.")
+    instagram: Optional[Literal["activo", "poco_activo", "no_tiene", ""]] = Field(
+        None, description="Lo que se vio en su Instagram. Vacío = sin revisar; sin el campo, no cambia.")
 
 
 class NoteIn(BaseModel):

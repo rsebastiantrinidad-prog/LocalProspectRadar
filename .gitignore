@@ -12,6 +12,8 @@ __pycache__/
 # Datos del usuario: leads, historial de búsquedas, logs y exportaciones
 data/*.db
 data/*.db-journal
+data/*.db-shm
+data/*.db-wal
 data/public/
 logs/
 *.xlsx

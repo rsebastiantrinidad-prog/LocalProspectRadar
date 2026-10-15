@@ -30,7 +30,7 @@ Doble click en `iniciar_ui.bat` (o `.venv\Scripts\python.exe -m streamlit run ap
 Interfaz nueva, solo PC y en modo oscuro (`frontend/`, React + Vite + TypeScript). Requiere Node 20+.
 
 - **Buscar negocios** (pantalla principal): pegás una coordenada o hacés clic en el mapa, elegís el radio y ves el círculo y los puntos que se van a recorrer antes de buscar. Al lanzar la búsqueda te lleva a sus resultados.
-- **Búsquedas**: todas las búsquedas quedan guardadas con sus resultados. Cada una se abre con su mapa (color según la web: sin web, solo redes, agregador, dominio propio) y una tabla con teléfono, rating, % de quejas y de recomendación; en vivo mientras corre. Filtros, guardar en Mis prospectos, exportar a Excel/CSV, repetir o eliminar del historial.
+- **Búsquedas**: todas las búsquedas quedan guardadas con sus resultados. Cada una se abre con su mapa (color según la web: sin web, solo redes, agregador, dominio propio) y una tabla con teléfono, rating, % de quejas y de recomendación y la prioridad de prospección (ver abajo), ordenada por prioridad y filtrable por tipo de prospecto; en vivo mientras corre. Al buscar se puede pedir un rango de reseñas y de estrellas (por ejemplo, 60 a 250 reseñas y 3,5 a 4,5 ★). Filtros, guardar en Mis prospectos, exportar a Excel/CSV, repetir o eliminar del historial.
 - **Mis prospectos**: tablero Kanban con seis columnas (Pendiente, Contactado, Propuesta enviada, Cerrado, Rechazado, Freezado). Se arrastran las tarjetas; cada prospecto tiene ficha con contacto, nota e historial de cambios. Exporta a Excel/CSV con estado y nota.
 - **Análisis del sector**: independiente de las búsquedas. Se elige rubro y zona; releva sus propios negocios en Maps y analiza las reseñas negativas de los más quejados (ver más abajo). El **Panel** cruza todo lo capturado en todos los análisis: filtros por rubro, período, estrellas, presencia web, gravedad y tema; indicadores; lecturas automáticas ("lo que dicen los datos"); mapa de calor tema × rubro; dolores más extendidos; de los dolores a las soluciones (con cuántos negocios sin web propia los sufren); evolución; dispersión de negocios (quejas vs. dolores resolubles) y la evidencia textual de cada cruce. Cada gráfico se puede ver como tabla.
 - Mapa: Leaflet + OpenStreetMap (sin claves).
@@ -158,6 +158,12 @@ python -m gmaps_scraper.main scrape -c "odontologos" -l "Palermo, Buenos Aires" 
 # Grid search desde una coordenada pegada de Google Maps (también acepta links de Maps o grados/min/seg)
 python -m gmaps_scraper.main scrape -c "barberias" --coord "-31.4135, -64.1811" --radius-km 2 --limit 100
 
+# Solo negocios con un rango de reseñas en Google (los de afuera se descartan desde la lista, sin abrir su ficha;
+# --limit cuenta solo los que entran en el rango; --max-reviews 0 = sin tope)
+python -m gmaps_scraper.main scrape -c "ferreterias" --coord "-31.4135, -64.1811" --radius-km 3 --min-reviews 60 --max-reviews 250
+# ...y/o un rango de estrellas (3.5 a 4.5 deja afuera a los impecables y a los de muy mala fama)
+python -m gmaps_scraper.main scrape -c "ferreterias" --coord "-31.4135, -64.1811" --radius-km 3 --min-rating 3.5 --max-rating 4.5
+
 # Grid search por lat/lon separados o bounding box
 python -m gmaps_scraper.main scrape -c "veterinarias" --lat -34.5875 --lon -58.425 --radius-km 2
 python -m gmaps_scraper.main scrape -c "gimnasios" --bbox "-34.60,-34.57,-58.44,-58.40"
@@ -228,6 +234,31 @@ frontend/                 # Interfaz React (Vite + TypeScript), solo PC y modo o
 | Rating > 4.0 | +10 |
 
 El resultado se acota a 0-100. Los subdominios gratuitos de constructores web, tiendas y apps de turnos (`minegocio.wixsite.com`, `x.mitiendanube.com`, `x.vercel.app`, `x.cloxsy.com`…) cuentan como agregador, porque el negocio no tiene dominio propio. La lista está en `PLATFORM_HOSTS` (`config.py`).
+
+## Prioridad de prospección (necesidad × propensión)
+
+El lead score de arriba dice "no tiene web". La prioridad intenta decir "probablemente necesite una solución digital
+**y** la compre" (`gmaps_scraper/pipeline/prospect_score.py`). Son dos puntajes de 0 a 100, cada uno con su confianza
+y su "por qué" (se ve en la ficha del prospecto):
+
+| Necesidad digital | Peso | Propensión a comprar | Peso |
+|---|---|---|---|
+| Web: sin web / solo redes / agregador / propia | 45 | Actividad reciente (reseñas nuevas; fase 2, todavía sin medir) | 25 |
+| Perfil de Maps incompleto (sin horarios cuenta doble, sin "Acerca de", sin reservas/pedidos/menú) | 20 | Presencia digital: usa Instagram o una plataforma (más que no tener nada) | 25 |
+| Quejas por información mal cargada (horarios, cerrado, dirección) | 15 | Responde reseñas | 15 |
+| Quejas que se resuelven con tecnología (análisis profundo) | 20 | Movimiento: cantidad de reseñas (las cadenas enormes puntúan menos) | 15 |
+| | | Celular / WhatsApp > fijo > sin teléfono | 15 |
+| | | Rating | 5 |
+
+- **Prioridad** = media geométrica de los dos: si uno es casi cero, la prioridad cae aunque el otro sea alto.
+- **Tipo de prospecto** (umbral 50): *Cliente ideal* (necesita y compraría), *Hay que educarlo* (necesita, poca
+  predisposición), *Venta de mejora* (ya es digital), *Descartar*.
+- Una señal sin dato no cuenta como cero: no suma ni resta y baja la confianza. El perfil de Maps se lee en las
+  búsquedas nuevas (las anteriores no lo tienen: repetirlas lo completa); las quejas, del análisis profundo.
+- **Instagram (casilla manual)**: en la ficha se marca si su Instagram está activo, poco activo o no tiene. Pisa lo
+  que muestra Maps y recalcula la propensión al instante.
+- "Reclamar esta empresa" ya no se le muestra a un visitante sin sesión, así que el negocio "reclamado" no se usa.
+- Los pesos son una hipótesis inicial: la idea es ajustarlos con los resultados del tablero (quién cerró y quién no).
 
 ## Resiliencia
 

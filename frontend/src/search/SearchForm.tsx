@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 
 import type { AppConfig, ZonePreview } from "../api";
 import { Alert, Card, Spinner } from "../components/ui";
@@ -9,6 +9,10 @@ export interface FormState {
   radiusKm: number;
   categories: string[];
   limit: number;
+  minReviews: number;          // 0 = sin mínimo
+  maxReviews: number | null;   // null = sin tope
+  minRating: number | null;    // estrellas, null = sin límite
+  maxRating: number | null;
   stepKm: number;
   zoom: number;
   withReputation: boolean;
@@ -18,7 +22,8 @@ export interface FormState {
 export function defaultForm(config: AppConfig | null): FormState {
   const d = config?.defaults;
   return {
-    coord: "", radiusKm: d?.radius_km ?? 2, categories: [], limit: d?.limit ?? 50,
+    coord: "", radiusKm: d?.radius_km ?? 2, categories: [], limit: d?.limit ?? 50, minReviews: 0, maxReviews: null,
+    minRating: null, maxRating: null,
     stepKm: d?.step_km ?? 1.2, zoom: d?.zoom ?? 15, withReputation: true, showBrowser: false,
   };
 }
@@ -68,6 +73,28 @@ function CategoryPicker({ value, options, onChange }: { value: string[]; options
   );
 }
 
+// Estrellas (1 a 5, con un decimal). Guarda su propio texto para poder escribir "3,5" sin que el valor intermedio
+// ("3,") lo pise; vacío = sin límite.
+function starsValue(text: string): number | null {
+  if (text.trim() === "") return null;
+  const n = Number(text.replace(",", "."));
+  return Number.isNaN(n) ? null : Math.round(Math.min(5, Math.max(1, n)) * 10) / 10;
+}
+
+function StarsInput({ id, label, placeholder, value, onChange }: {
+  id: string; label: string; placeholder: string; value: number | null; onChange: (v: number | null) => void;
+}) {
+  const [text, setText] = useState(value != null ? value.toLocaleString("es-AR") : "");
+  useEffect(() => {
+    if (starsValue(text) !== value) setText(value != null ? value.toLocaleString("es-AR") : "");
+  }, [value]); // solo cuando cambia desde afuera (Repetir búsqueda)
+  return (
+    <input id={id} className="input num" type="text" inputMode="decimal" placeholder={placeholder} aria-label={label}
+      value={text} onChange={(e) => { setText(e.target.value); onChange(starsValue(e.target.value)); }}
+      onBlur={() => setText(value != null ? value.toLocaleString("es-AR") : "")} />
+  );
+}
+
 export function SearchForm({ config, form, onChange, preview, previewError, previewLoading, busy, starting, error, onSubmit }: {
   config: AppConfig | null;
   form: FormState;
@@ -81,7 +108,9 @@ export function SearchForm({ config, form, onChange, preview, previewError, prev
   onSubmit: () => void;
 }) {
   const options = config?.default_categories ?? [];
-  const canSearch = !!preview && !previewError && !busy && !starting;
+  const badRating = form.minRating != null && form.maxRating != null && form.maxRating < form.minRating;
+  const canSearch = !!preview && !previewError && !busy && !starting && !(form.maxReviews != null && form.maxReviews < form.minReviews)
+    && !badRating;
   return (
     <Card title="Nueva búsqueda" subtitle="Pegá una coordenada o hacé clic en el mapa para elegir el centro.">
       {/* noValidate: los "step" de los números son solo para las flechitas; la API valida los valores */}
@@ -103,6 +132,36 @@ export function SearchForm({ config, form, onChange, preview, previewError, prev
         </div>
 
         <CategoryPicker value={form.categories} options={options} onChange={(categories) => onChange({ categories })} />
+
+        <div className="field">
+          <span className="label">Reseñas en Google</span>
+          <div className="row" style={{ gap: 8, alignItems: "center" }}>
+            <input id="f-min-reviews" className="input num" type="number" min={0} step={10} placeholder="0" aria-label="Reseñas desde"
+              value={form.minReviews || ""} onChange={(e) => onChange({ minReviews: Math.max(0, Number(e.target.value) || 0) })} />
+            <span className="muted">a</span>
+            <input id="f-max-reviews" className="input num" type="number" min={1} step={10} placeholder="sin tope" aria-label="Reseñas hasta"
+              value={form.maxReviews ?? ""} onChange={(e) => onChange({ maxReviews: e.target.value === "" ? null : Math.max(1, Number(e.target.value) || 1) })} />
+          </div>
+          {form.maxReviews != null && form.maxReviews < form.minReviews ? (
+            <span className="field-error">El máximo no puede ser menor que el mínimo.</span>
+          ) : (
+            <span className="hint">Solo trae negocios en ese rango (por ejemplo, 60 a 250). Vacío = sin filtro. El máximo de negocios cuenta solo los que entran.</span>
+          )}
+        </div>
+
+        <div className="field">
+          <span className="label">Estrellas</span>
+          <div className="row" style={{ gap: 8, alignItems: "center" }}>
+            <StarsInput id="f-min-rating" label="Estrellas desde" placeholder="1" value={form.minRating} onChange={(minRating) => onChange({ minRating })} />
+            <span className="muted">a</span>
+            <StarsInput id="f-max-rating" label="Estrellas hasta" placeholder="5" value={form.maxRating} onChange={(maxRating) => onChange({ maxRating })} />
+          </div>
+          {badRating ? (
+            <span className="field-error">El máximo de estrellas no puede ser menor que el mínimo.</span>
+          ) : (
+            <span className="hint">Por ejemplo, 3,5 a 4,5: deja afuera a los impecables y a los de muy mala fama. Vacío = sin filtro.</span>
+          )}
+        </div>
 
         <div className="field">
           <label htmlFor="f-limit">Máximo de negocios</label>

@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from gmaps_scraper.proc import CommandBuilder, default_command, kill_tree, spawn
 from gmaps_scraper.progress import RunProgress
@@ -77,8 +77,10 @@ class SearchRunner:
         command_builder: CommandBuilder = default_command,
         stop_grace_s: float = 30.0,
         poll_s: float = 0.4,
+        open_db: Optional[Callable[[], LeadDatabase]] = None,
     ) -> None:
         self.db_path = Path(db_path)
+        self.open_db = open_db or (lambda: LeadDatabase(self.db_path))
         self.runs_dir = Path(runs_dir)
         self.command_builder = command_builder
         self.stop_grace_s = stop_grace_s
@@ -186,7 +188,7 @@ class SearchRunner:
                     run.publish("activity", ev)
                     changed = True
 
-        with LeadDatabase(self.db_path) as db:
+        with self.open_db() as db:
             rows = db.new_run_results(run.run_id, run.last_rowid)
         for row in rows:
             run.last_rowid = max(run.last_rowid, row.pop("_rowid"))

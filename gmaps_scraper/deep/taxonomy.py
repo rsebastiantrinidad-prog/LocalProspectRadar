@@ -36,6 +36,9 @@ THEMES: tuple[Theme, ...] = (
     Theme(0, "otro", "Otro", ""),
 )
 THEME_BY_CODE = {t.code: t for t in THEMES}
+# Dolores que se resuelven con herramientas digitales (turnos, WhatsApp, precios a la vista, reclamos). Trato,
+# calidad, negligencia e higiene son de procesos internos: la tecnología ayuda poco. Igual que FAMILIES en el front.
+SOLVABLE_THEMES = frozenset({"comunicacion", "espera", "organizacion", "precios", "honestidad", "posventa"})
 VALID_CODES = frozenset(THEME_BY_CODE)
 
 SYSTEM_PROMPT = "Analizás reseñas negativas de negocios locales (español rioplatense) para detectar los problemas de los clientes."

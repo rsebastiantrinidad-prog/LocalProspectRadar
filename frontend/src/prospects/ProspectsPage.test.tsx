@@ -15,7 +15,14 @@ function prospect(id: string, name: string, extra: Partial<Lead> = {}): Lead {
   };
 }
 
-const SOL = prospect("a", "Veterinaria Sol");
+const SOL = prospect("a", "Veterinaria Sol", {
+  prospect_score: {
+    priority: 81, quadrant: "ideal", need: 100, need_confidence: 0.45,
+    need_reasons: [{ text: "No tiene web", effect: "+" }, { text: "Quejas sin leer", effect: "?" }],
+    propensity: 66, propensity_confidence: 0.6,
+    propensity_reasons: [{ text: "Celular / WhatsApp", effect: "+" }, { text: "Sin presencia digital visible en Maps (revisá su Instagram)", effect: "-" }],
+  },
+});
 const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
 const LUNA = prospect("b", "Clínica Luna", { status: "contactado", note: "Volver a llamar el lunes", note_at: daysAgo(3), notes_count: 2,
   query_category: "peluquerias" });
@@ -130,6 +137,35 @@ describe("Mis prospectos", () => {
     dragTo(card, screen.getByRole("region", { name: "Cerrado" }));
     expect(await screen.findByText(/No se pudo mover "Veterinaria Sol": Base bloqueada/)).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "Pendiente" })).getByText("Veterinaria Sol")).toBeInTheDocument();
+  });
+
+  it("la ficha explica la prioridad y la casilla de Instagram la recalcula", async () => {
+    const user = userEvent.setup();
+    const active = { ...SOL, instagram: "activo" as const, prospect_score: { ...SOL.prospect_score!, priority: 90, propensity: 81 } };
+    const calls = mockApi({
+      ...base,
+      "GET /api/prospects": () => ({ json: [SOL, LUNA] }),
+      "GET /api/prospects/a/notes": () => ({ json: [] }),
+      "GET /api/prospects/a/events": () => ({ json: [] }),
+      "PATCH /api/prospects/a": () => ({ json: active }),
+    });
+    render(<App />);
+    // la tarjeta del tablero muestra la prioridad y el tipo de prospecto; el filtro deja solo los ideales
+    const card = await screen.findByRole("button", { name: "Abrir Veterinaria Sol" });
+    expect(within(card).getByText("81 · Cliente ideal")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cliente ideal · 1" }));
+    expect(screen.queryByRole("button", { name: "Abrir Clínica Luna" })).not.toBeInTheDocument();
+
+    await user.click(card);
+    const why = await screen.findByRole("region", { name: "Por qué este prospecto" });
+    expect(within(why).getByText("No tiene web")).toBeInTheDocument();
+    expect(within(why).getByText("confianza baja")).toBeInTheDocument();
+    expect(within(why).getByText("Quejas sin leer").closest("li")).toHaveClass("unknown");
+
+    await user.selectOptions(within(why).getByLabelText("Su Instagram"), "activo");
+    expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({ instagram: "activo" });
+    await waitFor(() => expect(within(why).getByText("90")).toBeInTheDocument());
+    expect(within(why).getByLabelText("Su Instagram")).toHaveValue("activo");
   });
 
   it("sin prospectos, explica cómo conseguirlos", async () => {
