@@ -62,3 +62,24 @@ def test_search_runs_results_and_selective_save(tmp_path):
         db.delete_run(run)
         assert db.run_results(run) == [] and len(db.list_runs()) == 1
         assert db.saved_ids() == {"a"}  # borrar la búsqueda no toca Mis prospectos
+
+
+def test_the_old_single_note_becomes_the_first_entry_of_the_history(tmp_path):
+    import sqlite3
+
+    from gmaps_scraper.storage.database import LeadDatabase
+
+    path = tmp_path / "leads.db"
+    with LeadDatabase(path) as db:
+        db.conn.execute("INSERT INTO prospect_status (id, status, note, updated_at) VALUES ('a', 'contactado', ' Llamar el lunes ', '2026-10-01T12:00:00+00:00')")
+        db.conn.execute("INSERT INTO prospect_status (id, status, note, updated_at) VALUES ('b', 'pendiente', '   ', '2026-10-02T12:00:00+00:00')")
+        db.conn.commit()
+    with LeadDatabase(path) as db:  # al abrir, migra
+        notes = db.notes("a")
+        assert [(n["text"], n["created_at"]) for n in notes] == [("Llamar el lunes", "2026-10-01T12:00:00+00:00")]
+        assert db.notes("b") == []
+    with LeadDatabase(path) as db:  # solo una vez
+        assert len(db.notes("a")) == 1
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT COUNT(*) FROM prospect_status WHERE note IS NOT NULL").fetchone()[0] == 0
+    conn.close()

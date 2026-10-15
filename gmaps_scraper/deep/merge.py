@@ -74,13 +74,14 @@ class LabelMerger:
         self.client, self.limiter, self.chunk = client, limiter, chunk
         self.reasoning_effort = reasoning_effort
         self.stats = MergeStats()
+        self.on_usage: Optional[Callable[[int], None]] = None  # tokens que contaron para el cupo de Groq
 
     def _merge_chunk(self, sector: str, theme: int, known: list[str], labels: list[tuple[str, int]]) -> dict[str, str]:
         names = [label for label, _ in labels]
         extra = {"reasoning_effort": self.reasoning_effort} if self.reasoning_effort else None
         try:
             res = call_with_limits(self.client, self.limiter, build_messages(sector, theme, known, labels),
-                                   OUT_BASE_TOKENS + OUT_PER_LABEL * len(labels), extra=extra)
+                                   OUT_BASE_TOKENS + OUT_PER_LABEL * len(labels), extra=extra, on_usage=self.on_usage)
         except JsonFailure:
             self.stats.json_failures += 1
             if len(labels) > MIN_CHUNK:

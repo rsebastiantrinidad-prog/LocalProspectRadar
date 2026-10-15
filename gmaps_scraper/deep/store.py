@@ -69,6 +69,19 @@ CREATE TABLE IF NOT EXISTS label_groups (     -- unificación de etiquetas parec
     PRIMARY KEY (sector, theme, label)
 );
 
+-- Cupo diario de Groq: Groq no informa cuánto queda, así que se lleva la cuenta (ver deep/budget.py).
+CREATE TABLE IF NOT EXISTS llm_usage (         -- tokens que contaron para el cupo en cada llamada
+    at      REAL NOT NULL,                     -- segundos epoch
+    tokens  INTEGER NOT NULL,
+    reviews INTEGER NOT NULL DEFAULT 0         -- reseñas clasificadas en esa llamada (0 = unificación)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_at ON llm_usage (at);
+CREATE TABLE IF NOT EXISTS llm_limits (        -- lo que dijo Groq al cortar por cupo diario ("Used 199241")
+    at          REAL NOT NULL,
+    used        INTEGER NOT NULL,
+    daily_limit INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS runs (             -- corridas del análisis profundo
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at  TEXT NOT NULL,
@@ -217,6 +230,46 @@ class DeepStore:
         """Cuándo se descargaron por última vez las reseñas de cada negocio: hasta esa fecha llegan sus datos."""
         with self._conn() as conn:
             return {r[0]: r[1] for r in conn.execute("SELECT lead_id, MAX(fetched_at) FROM reviews GROUP BY lead_id")}
+
+    # ------------------------------------------------------------------ cupo de Groq
+
+    def add_usage(self, at: float, tokens: int, reviews: int = 0) -> None:
+        with self._conn() as conn:
+            conn.execute("INSERT INTO llm_usage (at, tokens, reviews) VALUES (?, ?, ?)", (at, tokens, reviews))
+
+    def usage_since(self, since: float) -> list[tuple[float, int]]:
+        with self._conn() as conn:
+            return [(r[0], r[1]) for r in conn.execute("SELECT at, tokens FROM llm_usage WHERE at > ? ORDER BY at", (since,))]
+
+    def usage_totals(self, since: float) -> tuple[int, int]:
+        """(tokens, reseñas) desde `since`: sirve para medir cuántos tokens lleva cada reseña."""
+        with self._conn() as conn:
+            row = conn.execute("SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(reviews), 0) FROM llm_usage WHERE at > ?",
+                               (since,)).fetchone()
+        return int(row[0]), int(row[1])
+
+    def add_limit(self, at: float, used: int, daily_limit: int) -> None:
+        with self._conn() as conn:
+            conn.execute("INSERT INTO llm_limits (at, used, daily_limit) VALUES (?, ?, ?)", (at, used, daily_limit))
+
+    def last_limit(self) -> Optional[tuple[float, int, int]]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT at, used, daily_limit FROM llm_limits ORDER BY at DESC LIMIT 1").fetchone()
+        return (row[0], row[1], row[2]) if row else None
+
+    def seed_usage(self, since: float, per_review: int) -> int:
+        """La primera vez, reconstruye el uso reciente con lo ya clasificado (cada reseña, `per_review` tokens)."""
+        with self._conn() as conn:
+            if conn.execute("SELECT 1 FROM llm_usage LIMIT 1").fetchone():
+                return 0
+            per_minute: dict[float, int] = {}
+            for (analyzed_at,) in conn.execute("SELECT analyzed_at FROM analyses"):
+                at = datetime.fromisoformat(analyzed_at).timestamp()
+                if at > since:
+                    per_minute[at - at % 60] = per_minute.get(at - at % 60, 0) + 1
+            rows = [(at, n * per_review, n) for at, n in sorted(per_minute.items())]
+            conn.executemany("INSERT INTO llm_usage (at, tokens, reviews) VALUES (?, ?, ?)", rows)
+        return len(rows)
 
     def problem_rows(self, version: str, lead_ids: Optional[Iterable[str]] = None) -> list[dict]:
         """Cada problema detectado, con su reseña, su negocio y su cita."""

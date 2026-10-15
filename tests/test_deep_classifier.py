@@ -3,12 +3,17 @@ import re
 import pytest
 
 from gmaps_scraper.deep.classifier import (
+    QUOTA,
+    Cancelled,
     Classifier,
+    QuotaState,
     ReviewJob,
     TokenLimiter,
+    call_with_limits,
     max_tokens_for,
     normalize_label,
     parse_response,
+    rate_limit_hit,
     retry_after_seconds,
 )
 from gmaps_scraper.deep.sentences import format_review, split_sentences
@@ -130,15 +135,17 @@ def test_limiter_never_blocks_forever_on_an_oversized_request():
 class FakeChat:
     """Modelo falso: lee las reseñas del prompt y responde según palabras clave."""
 
-    def __init__(self, tpm=8000, fail_first=0, drop_every=0, status=429, always_fail=False, empty_calls=()):
+    def __init__(self, tpm=8000, fail_first=0, drop_every=0, status=429, always_fail=False, empty_calls=(),
+                 message="Rate limit reached. Please try again in 0.5s."):
         self.calls, self.batch_sizes, self.seen = 0, [], []
         self.tpm, self.fail_first, self.drop_every, self.status, self.always_fail = tpm, fail_first, drop_every, status, always_fail
         self.empty_calls = set(empty_calls)  # números de llamada en las que el modelo devuelve [] para todo
+        self.message = message
 
     def chat(self, messages, json_mode=False, max_tokens=0, extra=None, **_):
         self.calls += 1
         if self.always_fail or self.calls <= self.fail_first:
-            raise LLMError("Rate limit reached. Please try again in 0.5s.", status=self.status)
+            raise LLMError(self.message, status=self.status)
         body = messages[1]["content"].split("Reseñas:\n", 1)[1]
         blocks = re.split(r"(?m)^#(\d+)\n", body)[1:]
         entries = []
@@ -281,3 +288,80 @@ def test_invalid_json_from_the_model_splits_the_batch_instead_of_aborting():
     results = clf.classify(jobs(14))
     assert len(results) == 14 and clf.stats.failed == 0
     assert clf.stats.json_failures >= 1 and max(chat.batch_sizes) <= 3
+
+
+# --------------------------------------------------------------------------- cupo diario
+
+DAILY = ("429: Rate limit reached for model `openai/gpt-oss-120b` in organization `org_x` service tier `on_demand` "
+         "on tokens per day (TPD): Limit 200000, Used 199241, Requested 4322. Please try again in 21m34.3s. Need more tokens?")
+
+
+@pytest.fixture(autouse=False)
+def clean_quota():
+    QUOTA.clear()
+    yield
+    QUOTA.clear()
+
+
+def test_rate_limit_hits_tell_the_daily_quota_from_the_minute_one():
+    assert retry_after_seconds("try again in 1h2m3.5s") == pytest.approx(3723.5)
+    day = rate_limit_hit(LLMError(DAILY, status=429, retry_after=1295))
+    assert (day.scope, day.wait_s, day.limit) == ("day", pytest.approx(1294.3), 200000)
+    minute = rate_limit_hit(LLMError("429: ... on tokens per minute (TPM): Limit 8000. Please try again in 7.5s.", status=429))
+    assert (minute.scope, minute.wait_s) == ("minute", 7.5)
+    # sin el texto de Groq: una espera larga es el cupo diario; si no hay dato, se usa el encabezado retry-after
+    assert rate_limit_hit(LLMError("429: sin detalle", status=429, retry_after=600)) == type(day)("day", 600, None)
+
+
+def test_quota_state_reports_the_pause_and_keeps_its_start_while_it_trickles():
+    clock = FakeClock()
+    quota = QuotaState(clock=clock.now)
+    assert quota.snapshot() is None
+    quota.hit(600, 200000)
+    first = quota.snapshot()
+    assert first["daily_limit"] == 200000 and first["until"] > first["since"]
+    clock.sleep(650)          # pasó la espera, pasó un lote y volvió a cortarse: es la misma racha
+    quota.hit(300, None)
+    again = quota.snapshot()
+    assert again["since"] == first["since"] and again["daily_limit"] == 200000 and again["until"] > first["until"]
+    clock.sleep(300 + 61)     # un minuto después de la última espera sin cortes: hay cupo
+    assert quota.snapshot() is None
+
+
+def test_waiting_for_the_daily_quota_does_not_use_up_attempts():
+    chat = FakeChat(fail_first=7, message=DAILY)  # 7 cortes por cupo diario y después responde
+    limiter, clock = make_limiter()
+    quota, waits = QuotaState(clock=clock.now), []
+    res = call_with_limits(chat, limiter, [{"role": "system", "content": "x"}, {"role": "user", "content": "Reseñas:\n#1\nMala espera."}],
+                           200, on_wait=waits.append, quota=quota)
+    assert res is not None and chat.calls == 8, "con 5 intentos, igual llega a la respuesta"
+    assert len(waits) == 7 and all(w.scope == "day" and w.limit == 200000 for w in waits)
+    assert sum(clock.slept) >= 7 * 1294, "esperó lo que pidió el proveedor cada vez"
+    assert quota.snapshot() is not None
+
+
+def test_a_long_wait_for_quota_stops_right_away_when_asked():
+    limiter, clock = make_limiter()
+    limiter.should_stop = lambda: sum(clock.slept) >= 3
+    limiter.penalize(1300)
+    with pytest.raises(Cancelled):
+        limiter.acquire(100)
+    assert sum(clock.slept) < 5 and max(clock.slept) <= 1.0, "mira cada segundo si se pidió detener"
+
+
+def test_classifier_rides_out_the_daily_quota_without_losing_reviews(clean_quota):
+    chat = FakeChat(fail_first=6, message=DAILY)
+    clf, _ = make_classifier(chat)
+    waits = []
+    results = clf.classify(jobs(10), on_wait=waits.append)
+    assert len(results) == 10 and clf.stats.failed == 0, "antes, tras 5 intentos el lote se perdía"
+    assert len(waits) == 6 and QUOTA.snapshot()["daily_limit"] == 200000
+
+
+def test_stopping_while_waiting_for_quota_keeps_what_was_done(clean_quota):
+    chat = FakeChat(fail_first=1000, message=DAILY)
+    clf, clock = make_classifier(chat)
+    stop = {"now": False}
+    results = clf.classify(jobs(10), should_stop=lambda: stop["now"], on_wait=lambda _: stop.update(now=True))
+    assert results == [] and clf.stats.failed == 0, "lo que esperaba cupo queda pendiente, no fallido"
+    assert chat.calls == 1 and sum(clock.slept) < 5

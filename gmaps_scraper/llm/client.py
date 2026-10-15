@@ -29,10 +29,12 @@ RATE_LIMIT_HEADERS = (
 class LLMError(RuntimeError):
     """Falla al llamar al proveedor. El mensaje no incluye la clave."""
 
-    def __init__(self, message: str, status: Optional[int] = None, failed_generation: Optional[str] = None) -> None:
+    def __init__(self, message: str, status: Optional[int] = None, failed_generation: Optional[str] = None,
+                 retry_after: Optional[float] = None) -> None:
         super().__init__(message)
         self.status = status
         self.failed_generation = failed_generation  # texto que el modelo generó cuando el JSON salió inválido
+        self.retry_after = retry_after              # segundos que pide esperar el proveedor (encabezado retry-after)
 
 
 @dataclass
@@ -91,8 +93,12 @@ class ChatClient:
         except Exception:
             detail = response.text[:200]
         detail = detail.replace(self._api_key, "***")  # nunca devolver la clave, ni por accidente
+        try:
+            retry_after = float(response.headers["retry-after"])
+        except (KeyError, ValueError):
+            retry_after = None
         return LLMError(f"{response.status_code}: {detail or 'error del proveedor'}", status=response.status_code,
-                        failed_generation=failed)
+                        failed_generation=failed, retry_after=retry_after)
 
     def list_models(self) -> list[dict]:
         try:

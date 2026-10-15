@@ -8,6 +8,9 @@ Decisiones de rendimiento (el cuello de botella en el plan gratuito de Groq son 
 - `max_tokens` se ajusta al tamaño esperado: Groq lo cuenta contra el cupo aunque no se use.
 - Una ventana deslizante de 60 s compartida entre hilos evita los errores 429; si igual aparece uno, se
   espera lo que indica el proveedor.
+- El cupo diario (en el plan gratuito, 200.000 tokens) es otra cosa: se recarga de a poco y Groq pide
+  esperar muchos minutos. Esa espera no cuenta como intento fallido (no se pierden lotes) y se informa
+  como pausa, para que la interfaz no muestre "trabajando" cuando en realidad espera cupo.
 - Los lotes que fallan o vuelven incompletos se parten en mitades en lugar de perderse.
 """
 from __future__ import annotations
@@ -20,6 +23,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from gmaps_scraper.deep.sentences import format_review, split_sentences
@@ -37,6 +41,8 @@ MAX_LABEL_WORDS = 8
 MAX_BATCH = 15                # reseñas por llamada: con más de ~20 el modelo se vuelve perezoso (etiquetas genéricas, citas cruzadas)
 EMPTY_SUSPICIOUS = 0.6         # si este share de un lote vuelve sin problemas se repite la llamada (son reseñas de 1-3★)
 EMPTY_CHECK_MIN = 4            # ...siempre que el lote tenga al menos estas reseñas
+DAILY_WAIT_S = 90              # un 429 que pide esperar más que esto no es el cupo por minuto
+STOP_CHECK_S = 1.0             # mientras espera cupo, cada cuánto mira si se pidió detener
 _DANGLING = {"y", "o", "e", "de", "del", "a", "al", "en", "con", "por", "para", "sin", "la", "el", "los", "las", "un", "una", "que"}
 
 
@@ -50,15 +56,22 @@ def max_tokens_for(n_reviews: int) -> int:
 
 # --------------------------------------------------------------------------- cupo de tokens
 
+class Cancelled(Exception):
+    """Se pidió detener mientras se esperaba cupo."""
+
+
 class TokenLimiter:
     """Ventana deslizante de 60 s del cupo de tokens por minuto, compartida por todos los hilos."""
 
-    def __init__(self, tpm: int = 8000, margin: float = 0.9, clock=time.monotonic, sleep=time.sleep) -> None:
+    def __init__(self, tpm: int = 8000, margin: float = 0.9, clock=time.monotonic, sleep=time.sleep,
+                 should_stop: Optional[Callable[[], bool]] = None) -> None:
         self.tpm, self.margin = tpm, margin
         self._clock, self._sleep = clock, sleep
         self._lock = threading.Lock()
         self._events: deque[list] = deque()   # [instante, tokens] de cada reserva
         self._blocked_until = 0.0
+        # si está, las esperas largas (cupo diario) se cortan apenas se pide detener
+        self.should_stop = should_stop
 
     @property
     def capacity(self) -> int:
@@ -72,6 +85,8 @@ class TokenLimiter:
         """Espera hasta que `tokens` entren en la ventana y devuelve la reserva (para ajustarla después)."""
         tokens = min(tokens, self.capacity)  # un lote más grande que el cupo entero no puede esperar para siempre
         while True:
+            if self.should_stop and self.should_stop():
+                raise Cancelled()
             with self._lock:
                 now = self._clock()
                 while self._events and now - self._events[0][0] >= 60:
@@ -83,7 +98,8 @@ class TokenLimiter:
                     return reservation
                 if wait == 0:
                     wait = self._events[0][0] + 60 - now + 0.05
-            self._sleep(max(wait, 0.05))
+            wait = max(wait, 0.05)
+            self._sleep(min(wait, STOP_CHECK_S) if self.should_stop else wait)
 
     def settle(self, reservation: list, actual_tokens: int) -> None:
         """Reemplaza la estimación por lo que realmente se gastó."""
@@ -197,9 +213,65 @@ def parse_response(parsed: Any, sentences: list[list[str]]) -> dict[int, list[di
 
 
 def retry_after_seconds(message: str, default: float = 15.0) -> float:
-    """Segundos de espera que pide un error 429 ('Please try again in 1.02s' o '2m3.5s')."""
-    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", message)
-    return (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else default
+    """Segundos de espera que pide un error 429 ('Please try again in 1.02s', '2m3.5s' o '1h2m3.5s')."""
+    m = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)s", message)
+    return (int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3))) if m else default
+
+
+@dataclass
+class RateLimitHit:
+    scope: str                 # "day" (cupo diario) o "minute" (cupo por minuto)
+    wait_s: float
+    limit: Optional[int]       # el cupo de la cuenta, si el proveedor lo informa
+    used: Optional[int] = None  # cuánto del cupo diario ya se usó, según el proveedor (calibra la cuenta propia)
+
+
+def rate_limit_hit(exc: LLMError) -> RateLimitHit:
+    """Qué cupo se agotó en un 429. Groq lo dice: '... on tokens per day (TPD): Limit 200000, Used ...'."""
+    message = str(exc)
+    wait = retry_after_seconds(message, default=exc.retry_after or 15.0)
+    scope = re.search(r"per (day|minute)", message)
+    limit = re.search(r"Limit (\d+)", message)
+    used = re.search(r"Used (\d+)", message)
+    return RateLimitHit(scope.group(1) if scope else ("day" if wait > DAILY_WAIT_S else "minute"), wait,
+                        int(limit.group(1)) if limit else None, int(used.group(1)) if used else None)
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+class QuotaState:
+    """Si Groq cortó por cupo diario, y hasta cuándo: lo muestra la interfaz (barra lateral y aviso)."""
+
+    def __init__(self, clock=time.time) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hit: Optional[tuple[float, float, Optional[int]]] = None  # (hasta, desde, cupo diario)
+
+    def hit(self, wait_s: float, limit: Optional[int]) -> None:
+        now = self._clock()
+        with self._lock:
+            # sigue siendo la misma racha si la espera anterior terminó hace poco (el cupo se recarga de a gotas)
+            ongoing = self._hit and self._hit[0] > now - 15 * 60
+            since = self._hit[1] if ongoing else now
+            until = max(now + wait_s, self._hit[0]) if ongoing else now + wait_s
+            self._hit = (until, since, limit or (self._hit[2] if ongoing else None))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._hit = None
+
+    def snapshot(self) -> Optional[dict]:
+        """None si hay cupo. Un minuto de margen tras la espera: el próximo pedido suele volver a cortarse."""
+        with self._lock:
+            if not self._hit or self._hit[0] + 60 < self._clock():
+                return None
+            until, since, limit = self._hit
+        return {"until": _iso(until), "since": _iso(since), "daily_limit": limit}
+
+
+QUOTA = QuotaState()  # uno por proceso: todas las llamadas a Groq comparten el cupo de la cuenta
 
 
 # --------------------------------------------------------------------------- una llamada con cupo
@@ -217,13 +289,20 @@ def call_with_limits(
     extra: Optional[dict] = None,
     on_retry: Optional[Callable[[], None]] = None,
     attempts: int = MAX_ATTEMPTS,
+    on_wait: Optional[Callable[[RateLimitHit], None]] = None,
+    quota: Optional[QuotaState] = None,
+    on_usage: Optional[Callable[[int], None]] = None,
 ) -> Optional[ChatResult]:
     """Una llamada en modo JSON respetando el cupo: reserva tokens, reintenta ante 429 y errores del
     proveedor, y ajusta el cupo a lo realmente gastado y al límite que informa la cuenta.
 
-    Devuelve None si el proveedor siguió fallando; lanza JsonFailure si el modelo armó un JSON inválido."""
+    Sin cupo diario espera lo que haga falta (sin gastar intentos) y avisa por `on_wait`; se corta con
+    Cancelled si el limitador tiene `should_stop`. Devuelve None si el proveedor siguió fallando; lanza
+    JsonFailure si el modelo armó un JSON inválido."""
+    quota = quota or QUOTA
     estimate = estimate_tokens("".join(m["content"] for m in messages)) + max_tokens
-    for attempt in range(attempts):
+    attempt = 0
+    while attempt < attempts:
         reservation = limiter.acquire(estimate)
         try:
             res = client.chat(messages, json_mode=True, max_tokens=max_tokens, extra=extra)
@@ -234,15 +313,30 @@ def call_with_limits(
             if exc.status == 400 and ("Failed to generate JSON" in str(exc) or "Failed to validate JSON" in str(exc)):
                 raise JsonFailure(str(exc)) from exc
             if exc.status == 429:
-                wait = retry_after_seconds(str(exc)) + 0.5
-                log.info("Límite de tokens: se espera %.1f s", wait)
+                hit = rate_limit_hit(exc)
+                wait = hit.wait_s + 0.5
+                if hit.scope == "day":
+                    # el cupo diario se recarga de a poco: esperarlo no es un intento fallido
+                    quota.hit(wait, hit.limit)
+                    log.warning("Sin cupo diario de Groq%s: se reintenta en %.0f s",
+                                f" ({hit.limit} tokens por día)" if hit.limit else "", wait)
+                else:
+                    attempt += 1
+                    log.info("Límite de tokens: se espera %.1f s", wait)
                 limiter.penalize(wait)
+                if on_wait:
+                    on_wait(RateLimitHit(hit.scope, wait, hit.limit, hit.used))
             elif exc.status is None or exc.status >= 500:
-                limiter.penalize(1.5 * (attempt + 1))
+                attempt += 1
+                limiter.penalize(1.5 * attempt)
             else:
                 raise
             continue
         limiter.settle(reservation, (res.prompt_tokens or 0) + (res.completion_tokens or 0))
+        if on_usage:
+            # Groq descuenta del cupo diario lo pedido (prompt + max_tokens), no solo lo usado: su mensaje al cortar
+            # dice "Requested 4322" para un lote de 15, y con eso cuadra el corte medido el 14/10
+            on_usage((res.prompt_tokens or 0) + max(max_tokens, res.completion_tokens or 0))
         if limit := res.rate_limits.get("x-ratelimit-limit-tokens"):
             limiter.set_limit(int(limit))
         return res
@@ -268,6 +362,8 @@ class Classifier:
         self._static_tokens = estimate_tokens(SYSTEM_PROMPT + INSTRUCTIONS) + 40
         self._lock = threading.Lock()
         self.stats = ClassifyStats()
+        self._on_wait: Optional[Callable[[RateLimitHit], None]] = None
+        self._on_usage: Optional[Callable[[int, int], None]] = None
 
     # -- armado de lotes
 
@@ -297,7 +393,8 @@ class Classifier:
         extra = {"reasoning_effort": self.reasoning_effort} if self.reasoning_effort else None
         try:
             res = call_with_limits(self.client, self.limiter, self.build_messages(sentences), max_tokens_for(len(sentences)),
-                                   extra=extra, on_retry=self._count_retry)
+                                   extra=extra, on_retry=self._count_retry, on_wait=self._on_wait,
+                                   on_usage=(lambda t: self._on_usage(t, len(sentences))) if self._on_usage else None)
         except JsonFailure:
             # el modelo armó un JSON inválido (más probable en lotes grandes): el lote se parte y se reintenta
             with self._lock:
@@ -360,22 +457,31 @@ class Classifier:
         on_progress: Optional[Callable[[int, int, ClassifyStats], None]] = None,
         should_stop: Optional[Callable[[], bool]] = None,
         on_batch: Optional[Callable[[list[Analysis]], None]] = None,
+        on_wait: Optional[Callable[[RateLimitHit], None]] = None,
+        on_usage: Optional[Callable[[int, int], None]] = None,
     ) -> list[Analysis]:
         """Clasifica todas las reseñas con varios hilos. Las ya clasificadas hasta una detención se devuelven igual.
 
         `on_batch` recibe cada lote apenas termina (desde el hilo que lo procesó): sirve para guardarlo enseguida
-        y que una caída no pierda lo ya pagado."""
+        y que una caída no pierda lo ya pagado. `on_wait` avisa cada vez que el proveedor pide esperar cupo."""
         started = time.monotonic()
         queue: deque[ReviewJob] = deque(reviews)
         results: list[Analysis] = []
         self.stats = ClassifyStats(reviews=len(reviews))
+        self._on_wait = on_wait
+        self._on_usage = on_usage  # (tokens que contaron para el cupo, reseñas de la llamada)
+        if should_stop and not self.limiter.should_stop:
+            self.limiter.should_stop = should_stop  # detener corta también una espera larga de cupo
 
         def worker() -> None:
             while not (should_stop and should_stop()):
                 batch = self._take_batch(queue)
                 if not batch:
                     return
-                done = self._process(batch)
+                try:
+                    done = self._process(batch)
+                except Cancelled:
+                    return  # el lote en espera queda pendiente: se clasifica la próxima vez
                 if on_batch and done:
                     on_batch(done)
                 with self._lock:

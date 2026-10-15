@@ -23,6 +23,8 @@ from gmaps_scraper.api.schemas import (
     LeadOut,
     LogFileOut,
     LogTailOut,
+    NoteIn,
+    NoteOut,
     ProspectEventOut,
     ProspectUpdateIn,
     RemovedOut,
@@ -50,6 +52,7 @@ from gmaps_scraper.deep.store import DeepStore
 from gmaps_scraper.logging_setup import setup_logging
 from gmaps_scraper.progress import WEB_LABELS
 from gmaps_scraper.settings import get_setting, is_configured
+from gmaps_scraper.deep.classifier import QUOTA
 from gmaps_scraper.public.cache import Fetcher, PublicCache, http_get
 from gmaps_scraper.public.context import PublicContext
 from gmaps_scraper.storage.database import LeadDatabase, leads_to_bytes
@@ -188,10 +191,13 @@ def create_app(
 
     @app.get("/api/integrations", tags=["general"])
     def integrations() -> dict:
-        """Qué servicios externos están configurados (nunca devuelve las claves)."""
+        """Qué servicios externos están configurados (nunca devuelve las claves), si Groq se quedó sin cupo
+        diario (`quota`: hasta cuándo se espera el próximo intento; null si hay cupo) y cuánto queda (`budget`)."""
         return {
             "apify": {"configured": is_configured("APIFY_TOKEN")},
-            "groq": {"configured": is_configured("GROQ_API_KEY"), "model": get_setting("GROQ_MODEL")},
+            "groq": {"configured": is_configured("GROQ_API_KEY"), "model": get_setting("GROQ_MODEL"), "quota": QUOTA.snapshot(),
+                     # estimación propia de lo que queda del cupo diario (Groq no lo informa)
+                     "budget": deep_engine.budget.available() if getattr(deep_engine, "budget", None) else None},
         }
 
     @app.get("/api/stats", response_model=StatsOut, tags=["prospectos"])
@@ -402,11 +408,37 @@ def create_app(
 
     @app.patch("/api/prospects/{lead_id}", response_model=LeadOut, tags=["prospectos"])
     def update_prospect(lead_id: str, body: ProspectUpdateIn) -> dict:
-        """Mueve el prospecto de columna en el tablero y/o cambia su nota."""
+        """Mueve el prospecto de columna en el tablero (y, si viene `note`, la suma al historial de notas)."""
         with open_db() as db:
             if not db.update_prospect(lead_id, status=body.status, note=body.note):
                 raise HTTPException(404, "Ese negocio no está en Mis prospectos")
             return db.get_prospect(lead_id)
+
+    @app.get("/api/prospects/{lead_id}/notes", response_model=list[NoteOut], tags=["prospectos"])
+    def prospect_notes(lead_id: str) -> list[dict]:
+        """Las notas del prospecto, de la más nueva a la más vieja, con su fecha (y la de edición, si se corrigió)."""
+        with open_db() as db:
+            if db.get_prospect(lead_id) is None:
+                raise HTTPException(404, "Ese negocio no está en Mis prospectos")
+            return db.notes(lead_id)
+
+    @app.post("/api/prospects/{lead_id}/notes", response_model=NoteOut, status_code=201, tags=["prospectos"])
+    def add_prospect_note(lead_id: str, body: NoteIn) -> dict:
+        """Suma una nota al historial del prospecto, con la fecha de hoy."""
+        with open_db() as db:
+            note = db.add_note(lead_id, body.text)
+        if note is None:
+            raise HTTPException(404, "Ese negocio no está en Mis prospectos")
+        return note
+
+    @app.patch("/api/prospects/{lead_id}/notes/{note_id}", response_model=NoteOut, tags=["prospectos"])
+    def edit_prospect_note(lead_id: str, note_id: int, body: NoteIn) -> dict:
+        """Corrige una nota: conserva cuándo se escribió y registra cuándo se editó."""
+        with open_db() as db:
+            note = db.edit_note(lead_id, note_id, body.text)
+        if note is None:
+            raise HTTPException(404, "No existe esa nota")
+        return note
 
     @app.get("/api/prospects/{lead_id}/events", response_model=list[ProspectEventOut], tags=["prospectos"])
     def prospect_events(lead_id: str) -> list[dict]:

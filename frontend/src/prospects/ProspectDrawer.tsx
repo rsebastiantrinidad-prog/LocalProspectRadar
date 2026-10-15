@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { api, type Lead, type ProspectEvent, type ProspectStatus } from "../api";
+import { api, type Lead, type ProspectEvent, type ProspectNote, type ProspectStatus } from "../api";
 import { Alert, Spinner } from "../components/ui";
 import { dateTime, num, pct } from "../format";
 import { WEB } from "../search/web";
@@ -10,7 +10,46 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-// Ficha de un prospecto: contacto, estado, nota e historial.
+// Una nota del historial: fecha, texto y, si se corrigió, cuándo. Se puede editar en el lugar.
+function NoteItem({ note, onSave }: { note: ProspectNote; onSave: (text: string) => Promise<void> }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(note.text);
+  const [saving, setSaving] = useState(false);
+  async function save() {
+    setSaving(true);
+    try {
+      await onSave(text);
+      setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <li className="note" aria-label={`Nota del ${dateTime(note.created_at)}`}>
+      <div className="note-head">
+        <span>{dateTime(note.created_at)}</span>
+        {note.updated_at && <span className="faint">· editada {dateTime(note.updated_at)}</span>}
+        <span className="spacer" />
+        {!editing && <button className="btn btn-ghost btn-sm" onClick={() => { setText(note.text); setEditing(true); }}>Editar</button>}
+      </div>
+      {editing ? (
+        <div className="stack" style={{ gap: 6 }}>
+          <textarea className="input textarea" rows={3} value={text} aria-label="Editar nota" onChange={(e) => setText(e.target.value)} />
+          <div className="row" style={{ gap: 6 }}>
+            <button className="btn btn-primary btn-sm" disabled={!text.trim() || text.trim() === note.text || saving} onClick={save}>
+              {saving ? "Guardando…" : "Guardar cambios"}
+            </button>
+            <button className="btn btn-ghost btn-sm" onClick={() => setEditing(false)}>Cancelar</button>
+          </div>
+        </div>
+      ) : (
+        <p className="note-text">{note.text}</p>
+      )}
+    </li>
+  );
+}
+
+// Ficha de un prospecto: contacto, estado, notas (con fecha, editables) e historial.
 export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
   lead: Lead;
   onClose: () => void;
@@ -18,15 +57,20 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
   onSaved: (lead: Lead) => void;
   onRemoved: (id: string) => void;
 }) {
-  const [note, setNote] = useState(lead.note ?? "");
+  const [draft, setDraft] = useState("");
+  const [notes, setNotes] = useState<ProspectNote[] | null>(null);
   const [events, setEvents] = useState<ProspectEvent[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const status = lead.status ?? "pendiente";
 
   useEffect(() => {
-    setNote(lead.note ?? "");
+    setDraft("");
     setMessage(null);
+    let alive = true;
+    setNotes(null);
+    api.prospectNotes(lead.id).then((n) => alive && setNotes(n)).catch(() => alive && setNotes([]));
+    return () => { alive = false; };
   }, [lead.id]); // solo al cambiar de prospecto: no pisar lo que se está escribiendo
 
   useEffect(() => {
@@ -41,16 +85,37 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  async function saveNote() {
+  // la tarjeta del tablero muestra la última nota y cuándo fue
+  function publish(list: ProspectNote[]) {
+    setNotes(list);
+    const last = list[0];
+    onSaved({ ...lead, note: last?.text ?? null, note_at: last ? last.updated_at ?? last.created_at : null, notes_count: list.length });
+  }
+
+  async function addNote() {
     setSaving(true);
     setMessage(null);
     try {
-      onSaved(await api.updateProspect(lead.id, { note }));
-      setMessage({ kind: "info", text: "Nota guardada." });
+      const note = await api.addNote(lead.id, draft);
+      publish([note, ...(notes ?? [])]);
+      setDraft("");
+      setMessage({ kind: "info", text: "Nota agregada." });
     } catch (e) {
       setMessage({ kind: "error", text: errorText(e) });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function editNote(id: number, text: string) {
+    setMessage(null);
+    try {
+      const note = await api.editNote(lead.id, id, text);
+      publish((notes ?? []).map((n) => (n.id === id ? note : n)));
+      setMessage({ kind: "info", text: "Nota editada." });
+    } catch (e) {
+      setMessage({ kind: "error", text: errorText(e) });
+      throw e;
     }
   }
 
@@ -65,7 +130,6 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
   }
 
   const rep = lead.reputation;
-  const noteChanged = note.trim() !== (lead.note ?? "");
   return (
     <>
       <div className="overlay" onClick={onClose} />
@@ -103,14 +167,24 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
           </div>
 
           <div className="field">
-            <label htmlFor="p-note">Nota</label>
-            <textarea id="p-note" className="input textarea" rows={4} value={note} placeholder="Con quién hablaste, qué le ofreciste, cuándo volver a llamar…"
-              onChange={(e) => setNote(e.target.value)} />
+            <label htmlFor="p-note">Nueva nota</label>
+            <textarea id="p-note" className="input textarea" rows={3} value={draft} placeholder="Con quién hablaste, qué le ofreciste, cuándo volver a llamar…"
+              onChange={(e) => setDraft(e.target.value)} />
             <div className="row">
-              <button className="btn btn-primary btn-sm" disabled={!noteChanged || saving} onClick={saveNote}>{saving ? "Guardando…" : "Guardar nota"}</button>
+              <button className="btn btn-primary btn-sm" disabled={!draft.trim() || saving} onClick={addNote}>{saving ? "Guardando…" : "Agregar nota"}</button>
+              <span className="small faint">Queda en el historial con la fecha de hoy.</span>
             </div>
           </div>
           {message && <Alert kind={message.kind}>{message.text}</Alert>}
+
+          <div className="field">
+            <span className="label">Notas{notes?.length ? ` · ${notes.length}` : ""}</span>
+            {notes == null ? <Spinner /> : notes.length === 0 ? <span className="small faint">Todavía no hay notas.</span> : (
+              <ol className="notes">
+                {notes.map((n) => <NoteItem key={n.id} note={n} onSave={(text) => editNote(n.id, text)} />)}
+              </ol>
+            )}
+          </div>
 
           <div className="field">
             <span className="label">Historial</span>

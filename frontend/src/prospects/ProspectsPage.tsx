@@ -29,7 +29,12 @@ function Card({ lead, onOpen, onDragStart }: { lead: Lead; onOpen: () => void; o
           {since && <span className="faint">{since}</span>}
         </span>
       )}
-      {lead.note && <span className="kanban-card-note small">{lead.note}</span>}
+      {lead.note && (
+        <span className="kanban-card-notes">
+          {lead.note_at && <span className="kanban-card-note-at faint">Última nota {daysSince(lead.note_at)}{(lead.notes_count ?? 0) > 1 ? ` · ${lead.notes_count} notas` : ""}</span>}
+          <span className="kanban-card-note small">{lead.note}</span>
+        </span>
+      )}
     </button>
   );
 }

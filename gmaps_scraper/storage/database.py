@@ -3,8 +3,9 @@
 - `search_runs` / `run_results`: lo que devolvió cada búsqueda. Es el historial de trabajo:
   no son prospectos hasta que el usuario elige guardarlos.
 - `leads`: "Mis prospectos", solo lo que el usuario seleccionó para trabajar.
-- `prospect_status` / `prospect_events`: el seguimiento de cada prospecto (estado del tablero, nota e
-  historial de cambios).
+- `prospect_status` / `prospect_events`: el seguimiento de cada prospecto (estado del tablero e historial
+  de cambios).
+- `prospect_notes`: las notas de cada prospecto, una por vez que se anota algo, con su fecha (se pueden editar).
 """
 from __future__ import annotations
 
@@ -87,6 +88,14 @@ CREATE TABLE IF NOT EXISTS prospect_events (
     at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_prospect_events_id ON prospect_events (id);
+CREATE TABLE IF NOT EXISTS prospect_notes (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL,                 -- mismo id que leads
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT                           -- si se editó
+);
+CREATE INDEX IF NOT EXISTS idx_prospect_notes_id ON prospect_notes (id);
 
 CREATE TABLE IF NOT EXISTS reputation (
     id         TEXT PRIMARY KEY,
@@ -140,6 +149,17 @@ class LeadDatabase:
         self.conn = sqlite3.connect(str(path), timeout=15)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate_notes()
+
+    def _migrate_notes(self) -> None:
+        """Antes había una sola nota por prospecto (en prospect_status): pasa a ser la primera del historial."""
+        if self.conn.execute("SELECT 1 FROM prospect_status WHERE note IS NOT NULL LIMIT 1").fetchone() is None:
+            return
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO prospect_notes (id, text, created_at)
+                   SELECT id, TRIM(note), updated_at FROM prospect_status WHERE note IS NOT NULL AND TRIM(note) != ''""")
+            self.conn.execute("UPDATE prospect_status SET note = NULL WHERE note IS NOT NULL")
 
     def close(self) -> None:
         self.conn.close()
@@ -171,6 +191,7 @@ class LeadDatabase:
             cur = self.conn.executemany("DELETE FROM leads WHERE id = ?", ids)
             self.conn.executemany("DELETE FROM prospect_status WHERE id = ?", ids)
             self.conn.executemany("DELETE FROM prospect_events WHERE id = ?", ids)
+            self.conn.executemany("DELETE FROM prospect_notes WHERE id = ?", ids)
         return cur.rowcount if cur.rowcount >= 0 else len(ids)
 
     def saved_ids(self) -> set[str]:
@@ -211,44 +232,90 @@ class LeadDatabase:
     # ------------------------------------------------------------------ Seguimiento de prospectos
 
     def _attach_status(self, rows: list[dict]) -> list[dict]:
-        """Agrega `status`, `note` y `status_updated_at` a cada prospecto (sin fila = pendiente)."""
+        """Agrega `status` y `status_updated_at` (sin fila = pendiente) y la última nota con su fecha
+        (`note`, `note_at`, `notes_count`) a cada prospecto."""
         ids = [r["id"] for r in rows]
         found: dict[str, sqlite3.Row] = {}
+        notes: dict[str, sqlite3.Row] = {}
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
-            found.update({r["id"]: r for r in self.conn.execute(
-                f"SELECT * FROM prospect_status WHERE id IN ({', '.join('?' for _ in chunk)})", chunk)})
+            marks = ", ".join("?" for _ in chunk)
+            found.update({r["id"]: r for r in self.conn.execute(f"SELECT * FROM prospect_status WHERE id IN ({marks})", chunk)})
+            notes.update({r["id"]: r for r in self.conn.execute(
+                f"""SELECT n.id, n.text, COALESCE(n.updated_at, n.created_at) AS at, c.total
+                    FROM prospect_notes n JOIN (SELECT id, MAX(seq) AS last, COUNT(*) AS total FROM prospect_notes
+                                                WHERE id IN ({marks}) GROUP BY id) c ON c.id = n.id AND c.last = n.seq""", chunk)})
         for r in rows:
-            st = found.get(r["id"])
+            st, note = found.get(r["id"]), notes.get(r["id"])
             r["status"] = st["status"] if st else PROSPECT_STATUSES[0]
-            r["note"] = st["note"] if st else None
             r["status_updated_at"] = st["updated_at"] if st else None
+            r["note"] = note["text"] if note else None
+            r["note_at"] = note["at"] if note else None
+            r["notes_count"] = note["total"] if note else 0
         return rows
 
     def update_prospect(self, lead_id: str, status: Optional[str] = None, note: Optional[str] = None) -> bool:
-        """Cambia el estado y/o la nota de un prospecto. Cada cambio de estado queda en el historial.
+        """Cambia el estado de un prospecto (cada cambio queda en el historial) y, si viene, suma una nota.
         Devuelve False si el prospecto no existe."""
         if status is not None and status not in PROSPECT_STATUSES:
             raise ValueError(f"Estado desconocido: '{status}'")
         if self.conn.execute("SELECT 1 FROM leads WHERE id = ?", (lead_id,)).fetchone() is None:
             return False
-        current = self.conn.execute("SELECT status, note FROM prospect_status WHERE id = ?", (lead_id,)).fetchone()
+        if note and note.strip():
+            self.add_note(lead_id, note)
+        current = self.conn.execute("SELECT status FROM prospect_status WHERE id = ?", (lead_id,)).fetchone()
         old_status = current["status"] if current else PROSPECT_STATUSES[0]
         new_status = status or old_status
-        new_note = note if note is not None else (current["note"] if current else None)
+        if current and new_status == old_status:
+            return True
         now = _now()
         with self.conn:
             self.conn.execute(
-                """INSERT INTO prospect_status (id, status, note, updated_at) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET status = excluded.status, note = excluded.note,
+                """INSERT INTO prospect_status (id, status, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET status = excluded.status,
                        updated_at = CASE WHEN prospect_status.status = excluded.status
                                          THEN prospect_status.updated_at ELSE excluded.updated_at END""",
-                (lead_id, new_status, (new_note or "").strip() or None, now),
+                (lead_id, new_status, now),
             )
             if new_status != old_status:
                 self.conn.execute("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)",
                                   (lead_id, new_status, f"Antes: {old_status}", now))
         return True
+
+    # ------------------------------------------------------------------ Notas de prospectos
+
+    @staticmethod
+    def _note(row: sqlite3.Row) -> dict:
+        return {"id": row["seq"], "text": row["text"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+    def notes(self, lead_id: str) -> list[dict]:
+        """Las notas del prospecto, de la más nueva a la más vieja."""
+        return [self._note(r) for r in self.conn.execute(
+            "SELECT * FROM prospect_notes WHERE id = ? ORDER BY seq DESC", (lead_id,))]
+
+    def add_note(self, lead_id: str, text: str) -> Optional[dict]:
+        """Suma una nota con la fecha de hoy. None si el prospecto no existe."""
+        text = text.strip()
+        if not text:
+            raise ValueError("La nota está vacía")
+        if self.conn.execute("SELECT 1 FROM leads WHERE id = ?", (lead_id,)).fetchone() is None:
+            return None
+        with self.conn:
+            cur = self.conn.execute("INSERT INTO prospect_notes (id, text, created_at) VALUES (?, ?, ?)", (lead_id, text, _now()))
+        return self._note(self.conn.execute("SELECT * FROM prospect_notes WHERE seq = ?", (cur.lastrowid,)).fetchone())
+
+    def edit_note(self, lead_id: str, note_id: int, text: str) -> Optional[dict]:
+        """Corrige una nota: conserva cuándo se escribió y registra cuándo se editó. None si no existe."""
+        text = text.strip()
+        if not text:
+            raise ValueError("La nota está vacía")
+        row = self.conn.execute("SELECT * FROM prospect_notes WHERE seq = ? AND id = ?", (note_id, lead_id)).fetchone()
+        if row is None:
+            return None
+        if row["text"] != text:
+            with self.conn:
+                self.conn.execute("UPDATE prospect_notes SET text = ?, updated_at = ? WHERE seq = ?", (text, _now(), note_id))
+        return self._note(self.conn.execute("SELECT * FROM prospect_notes WHERE seq = ?", (note_id,)).fetchone())
 
     def prospect_events(self, lead_id: str) -> list[dict]:
         """Historial del prospecto, del más nuevo al más viejo."""
@@ -442,7 +509,7 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
     """Escribe los leads como 'xlsx' o 'csv' en una ruta o en un buffer binario."""
     import pandas as pd
 
-    extra = [c for c in ("distance_km", "status", "note") if rows and c in rows[0]]
+    extra = [c for c in ("distance_km", "status", "note", "note_at") if rows and c in rows[0]]
     df = pd.DataFrame(rows, columns=list(COLUMNS) + extra)
     if rows and any(r.get("reputation") for r in rows):
         for stars in range(1, 6):

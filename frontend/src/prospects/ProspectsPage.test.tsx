@@ -16,7 +16,9 @@ function prospect(id: string, name: string, extra: Partial<Lead> = {}): Lead {
 }
 
 const SOL = prospect("a", "Veterinaria Sol");
-const LUNA = prospect("b", "Clínica Luna", { status: "contactado", note: "Volver a llamar el lunes", query_category: "peluquerias" });
+const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+const LUNA = prospect("b", "Clínica Luna", { status: "contactado", note: "Volver a llamar el lunes", note_at: daysAgo(3), notes_count: 2,
+  query_category: "peluquerias" });
 
 // arrastrar y soltar con un dataTransfer mínimo (jsdom no lo trae)
 function dragTo(card: HTMLElement, column: HTMLElement) {
@@ -48,6 +50,11 @@ describe("Mis prospectos", () => {
         { status: "pendiente", detail: "Guardado desde la búsqueda #12", at: "2026-10-13T21:00:00Z" },
       ] }),
       "POST /api/prospects/remove": () => ({ json: { removed: 1 } }),
+      "GET /api/prospects/a/notes": () => ({ json: [
+        { id: 1, text: "Atendió la dueña", created_at: "2026-10-10T14:30:00Z", updated_at: null },
+      ] }),
+      "POST /api/prospects/a/notes": (body) => ({ status: 201, json: { id: 2, text: (body as { text: string }).text.trim(), created_at: new Date().toISOString(), updated_at: null } }),
+      "PATCH /api/prospects/a/notes/1": (body) => ({ json: { id: 1, text: (body as { text: string }).text, created_at: "2026-10-10T14:30:00Z", updated_at: new Date().toISOString() } }),
     });
     render(<App />);
 
@@ -58,6 +65,7 @@ describe("Mis prospectos", () => {
     expect(within(board).getByText("Veterinaria Sol")).toBeInTheDocument();
     const contacted = screen.getByRole("region", { name: "Contactado" });
     expect(within(contacted).getByText("Volver a llamar el lunes")).toBeInTheDocument();
+    expect(within(contacted).getByText("Última nota hace 3 días · 2 notas")).toBeInTheDocument();
 
     // arrastrar a "Contactado": se mueve al instante y se guarda
     dragTo(screen.getByRole("button", { name: "Abrir Veterinaria Sol" }), contacted);
@@ -77,12 +85,31 @@ describe("Mis prospectos", () => {
     await waitFor(() => expect(within(screen.getByRole("region", { name: "Propuesta enviada" })).getByText("Veterinaria Sol")).toBeInTheDocument());
     expect(await within(drawer).findByText("Guardado desde la búsqueda #12")).toBeInTheDocument();
 
-    const saveNote = within(drawer).getByRole("button", { name: "Guardar nota" });
-    expect(saveNote).toBeDisabled();
-    await user.type(within(drawer).getByLabelText("Nota"), "Le interesa la web");
-    await user.click(saveNote);
-    expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ note: "Le interesa la web" });
-    expect(await within(drawer).findByText("Nota guardada.")).toBeInTheDocument();
+    // notas: historial con fecha; la tarjeta muestra la última y cuándo fue
+    const notes = () => within(drawer).getAllByRole("listitem").filter((li) => li.classList.contains("note"));
+    expect(await within(drawer).findByText("Atendió la dueña")).toBeInTheDocument();
+    const add = within(drawer).getByRole("button", { name: "Agregar nota" });
+    expect(add).toBeDisabled();
+    await user.type(within(drawer).getByLabelText("Nueva nota"), "Le interesa la web");
+    await user.click(add);
+    expect(calls.find((c) => c.method === "POST" && c.path === "/api/prospects/a/notes")?.body).toEqual({ text: "Le interesa la web" });
+    expect(await within(drawer).findByText("Nota agregada.")).toBeInTheDocument();
+    expect(notes().map((n) => n.querySelector(".note-text")?.textContent)).toEqual(["Le interesa la web", "Atendió la dueña"]);
+    expect(within(drawer).getByLabelText("Nueva nota")).toHaveValue("");
+    const card = screen.getByRole("button", { name: "Abrir Veterinaria Sol" });
+    expect(within(card).getByText("Le interesa la web")).toBeInTheDocument();
+    expect(within(card).getByText("Última nota hoy · 2 notas")).toBeInTheDocument();
+
+    // editar una nota vieja: conserva su fecha y muestra cuándo se corrigió
+    const old = notes()[1];
+    await user.click(within(old).getByRole("button", { name: "Editar" }));
+    const box = within(old).getByLabelText("Editar nota");
+    await user.clear(box);
+    await user.type(box, "Atendió la dueña, Marta");
+    await user.click(within(old).getByRole("button", { name: "Guardar cambios" }));
+    expect(calls.find((c) => c.method === "PATCH" && c.path === "/api/prospects/a/notes/1")?.body).toEqual({ text: "Atendió la dueña, Marta" });
+    expect(await within(drawer).findByText("Atendió la dueña, Marta")).toBeInTheDocument();
+    expect(within(notes()[1]).getByText(/^· editada/)).toBeInTheDocument();
 
     // quitar
     vi.spyOn(window, "confirm").mockReturnValue(true);

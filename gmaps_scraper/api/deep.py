@@ -131,9 +131,30 @@ class DeepRunner:
             self._thread.start()
             return run_id
 
-    def _work(self, run_id: int, request: SectorRequest, max_cost_usd: float) -> None:
+    def resume(self, run_id: int) -> None:
+        """Retoma un análisis detenido, interrumpido o con error, desde donde quedó."""
+        with self._lock:
+            if self.busy:
+                raise HTTPException(409, f"Ya hay un análisis del sector en curso (#{self.active_id})")
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise HTTPException(404, f"No existe el análisis profundo #{run_id}")
+            if run["status"] == "done":
+                raise HTTPException(409, f"El análisis #{run_id} ya terminó")
+            if not (run["params"] or {}).get("lead_ids"):
+                raise HTTPException(409, "Este análisis se interrumpió antes de elegir los negocios: volvé a estimar y empezarlo de nuevo")
+            self.store.update_run(run_id, status="running", finished_at=None, error=None)
+            self._stop.clear()
+            self.active_id = run_id
+            self._thread = threading.Thread(target=self._work, args=(run_id, None, 0.0), daemon=True, name=f"deep-{run_id}")
+            self._thread.start()
+
+    def _work(self, run_id: int, request: Optional[SectorRequest], max_cost_usd: float) -> None:
         try:
-            report = self.engine.run_sector(run_id, request, max_cost_usd, should_stop=self._stop.is_set)
+            if request is None:  # reanudación
+                report = self.engine.resume_sector(run_id, should_stop=self._stop.is_set)
+            else:
+                report = self.engine.run_sector(run_id, request, max_cost_usd, should_stop=self._stop.is_set)
             run = self.store.get_run(run_id) or {}
             progress = {**(run.get("progress") or {}), "stage": "done"}
             self.store.finish_run(run_id, "stopped" if self._stop.is_set() else "done", report=report, progress=progress)
@@ -213,7 +234,7 @@ def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callabl
     @app.post("/api/sector/deep/estimate", tags=["sector"])
     def deep_estimate(body: DeepIn) -> dict:
         """Topes de costo y tiempo antes de empezar. No gasta nada."""
-        return {**estimate_sector(body.request(), engine.tpm), "integrations": integrations(),
+        return {**estimate_sector(body.request(), engine.tpm, engine.budget), "integrations": integrations(),
                 "busy": {"search": scraper_busy(), "deep": runner.active_id}}
 
     @app.post("/api/sector/deep", status_code=202, tags=["sector"])
@@ -238,6 +259,17 @@ def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callabl
     @app.get("/api/sector/deep/{run_id}", tags=["sector"])
     def deep_get(run_id: int) -> dict:
         """La corrida con su progreso y, al terminar, el informe."""
+        return require(run_id)
+
+    @app.post("/api/sector/deep/{run_id}/resume", status_code=202, tags=["sector"])
+    def deep_resume(run_id: int) -> dict:
+        """Retoma un análisis detenido o interrumpido: mismos negocios, sin volver a relevar en Maps; solo baja las
+        reseñas que falten y clasifica las pendientes (lo ya pagado y clasificado no se repite)."""
+        require(run_id)
+        missing = [n for n, ok in (("APIFY_TOKEN", integrations()["apify"]), ("GROQ_API_KEY", integrations()["groq"])) if not ok]
+        if missing:
+            raise HTTPException(503, f"Falta configurar {' y '.join(missing)} en .env")
+        runner.resume(run_id)
         return require(run_id)
 
     @app.post("/api/sector/deep/{run_id}/stop", status_code=202, tags=["sector"])

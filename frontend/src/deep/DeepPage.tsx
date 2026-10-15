@@ -75,7 +75,7 @@ export function DeepPage({ runId, sub, go }: { runId: number | null; sub: Sub | 
       {runId != null ? (
         <div className="deep-layout">
           <div className="stack">
-            <RunView key={runId} runId={runId} onFinished={loadRuns} />
+            <RunView key={runId} runId={runId} onFinished={loadRuns} onResumed={loadRuns} />
           </div>
           <History runs={runs} activeId={runId} onOpen={open} />
         </div>

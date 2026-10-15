@@ -2,6 +2,7 @@ import pytest
 
 from gmaps_scraper.api import deep as deep_api
 from gmaps_scraper.deep.pipeline import DeepAnalysis
+from gmaps_scraper.deep.store import DeepStore
 from tests.deep_fakes import FakeApify, FakeGroq
 from tests.test_api import make_client, start, wait_until  # noqa: F401  (make_client es un fixture)
 
@@ -135,3 +136,62 @@ def test_dashboard_businesses_go_to_my_prospects(make_client, configured):
     assert again.json() == {"saved": 3, "new": 1, "missing": []}
     assert next(p for p in client.get("/api/prospects").json() if p["id"] == ids[0])["status"] == "contactado"
     assert client.post("/api/sector/prospects", json={"lead_ids": []}).status_code == 422
+
+
+def test_integrations_tell_when_groq_ran_out_of_daily_quota(make_client):
+    from gmaps_scraper.deep.classifier import QUOTA
+
+    client = make_client()
+    QUOTA.clear()
+    assert client.get("/api/integrations").json()["groq"]["quota"] is None, "con cupo: nada que avisar"
+    QUOTA.hit(900, 200000)
+    try:
+        quota = client.get("/api/integrations").json()["groq"]["quota"]
+        assert quota["daily_limit"] == 200000 and quota["until"] > quota["since"]
+    finally:
+        QUOTA.clear()
+
+
+def test_estimate_says_whether_the_analysis_fits_in_todays_groq_quota(make_client, configured):
+    client = make_client(n=3, deep_engine_factory=fake_engine)
+    est = client.post("/api/sector/deep/estimate", json=BODY).json()
+    g = est["groq"]
+    assert g["daily_limit"] == 200_000 and g["available"] == 200_000 and g["fits"] is True
+    assert g["reviews"] == 27 and g["tokens_needed"] == 27 * g["tokens_per_review"], "3 negocios x 10 reseñas, 90% con texto"
+    big = client.post("/api/sector/deep/estimate", json={**BODY, "max_businesses": 100, "reviews_per_business": 200}).json()["groq"]
+    assert not big["fits"] and big["suggest"]["max_businesses"] < 100 and big["wait_s"] is None
+
+    # lo que gasta un análisis queda en la cuenta del cupo
+    run = finished(client, client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1}).json()["id"])
+    assert run["status"] == "done"
+    budget = client.get("/api/integrations").json()["groq"]["budget"]
+    assert budget["daily_limit"] == 200_000 and budget["available"] < 200_000
+
+
+def test_a_stopped_analysis_can_be_resumed_from_where_it_was(make_client, configured, tmp_path):
+    client = make_client(n=3, deep_engine_factory=fake_engine)
+    run = finished(client, client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1}).json()["id"])
+    assert client.post(f"/api/sector/deep/{run['id']}/resume").status_code == 409, "ya terminó"
+
+    store = DeepStore(tmp_path / "deep.db")  # lo deja como si se hubiera detenido
+    store.update_run(run["id"], status="stopped")
+    cost = store.get_run(run["id"])["cost_usd"]
+    r = client.post(f"/api/sector/deep/{run['id']}/resume")
+    assert r.status_code == 202 and r.json()["status"] == "running"
+    done = finished(client, run["id"])
+    assert done["status"] == "done" and done["report"]["coverage"]["businesses"] == 3
+    assert done["cost_usd"] == pytest.approx(cost), "no se pagó de nuevo"
+
+    # sin negocios elegidos no hay desde dónde retomar; y un análisis inexistente es 404
+    early = store.create_run({"sector": "x", "lead_ids": []})
+    store.finish_run(early, "stopped")
+    assert client.post(f"/api/sector/deep/{early}/resume").status_code == 409
+    assert client.post("/api/sector/deep/999/resume").status_code == 404
+
+
+def test_resume_needs_the_keys(make_client, monkeypatch, tmp_path):
+    monkeypatch.setattr(deep_api, "is_configured", lambda name: name == "GROQ_API_KEY")
+    client = make_client(deep_engine_factory=fake_engine)
+    run_id = DeepStore(tmp_path / "deep.db").create_run({"lead_ids": ["a"]})
+    r = client.post(f"/api/sector/deep/{run_id}/resume")
+    assert r.status_code == 503 and "APIFY_TOKEN" in r.json()["detail"]

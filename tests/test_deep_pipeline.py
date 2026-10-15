@@ -1,8 +1,11 @@
+import json
 import sqlite3
 
 import pytest
 
+from gmaps_scraper.deep.classifier import QUOTA
 from gmaps_scraper.deep.pipeline import DeepAnalysis, DeepError, DeepParams, plan_deep
+from gmaps_scraper.llm.client import LLMError
 from gmaps_scraper.deep.store import DeepStore
 from tests.deep_fakes import FakeApify, FakeGroq, lead_row, reputation
 
@@ -193,3 +196,78 @@ def test_budget_leaves_out_the_least_complained_businesses(store, tmp_path):
     other, _ = sector_engine(fresh, tmp_path)
     with pytest.raises(DeepError, match="no alcanza"):
         other.run_sector(fresh.create_run({}), request, max_cost_usd=0.001)
+
+
+class QuotaGroq(FakeGroq):
+    """Groq sin cupo diario las primeras veces que se le pide clasificar."""
+
+    def __init__(self, cuts: int) -> None:
+        super().__init__()
+        self.cuts = cuts
+
+    def chat(self, messages, **kwargs):
+        if "Reseñas:" in messages[-1]["content"] and self.cuts:
+            self.cuts -= 1
+            raise LLMError("429: Rate limit reached for model `m` on tokens per day (TPD): Limit 200000, Used 199999, "
+                           "Requested 3000. Please try again in 0.2s.", status=429)
+        return super().chat(messages, **kwargs)
+
+
+def test_running_out_of_daily_quota_pauses_the_run_visibly_and_loses_nothing(store, monkeypatch):
+    QUOTA.clear()
+    deep, _, groq = engine(store, groq=QuotaGroq(cuts=2))
+    deep.workers = 1
+    snapshots = []
+    update = store.update_run
+
+    def spy(run_id, **parts):
+        if "progress" in parts:
+            snapshots.append(json.loads(json.dumps(parts["progress"])))
+        return update(run_id, **parts)
+
+    monkeypatch.setattr(store, "update_run", spy)
+    plan = deep.plan(rows(), "Veterinarias", DeepParams(reviews_per_business=12))
+    run_id = store.create_run({})
+    report = deep.run(run_id, plan, max_cost_usd=plan["suggested_max_cost_usd"])
+    QUOTA.clear()
+
+    paused = [s["classify"]["paused"] for s in snapshots if (s.get("classify") or {}).get("paused")]
+    assert paused and paused[0]["reason"] == "daily" and paused[0]["until"] >= paused[0]["at"], "la pausa queda en el progreso"
+    assert len({p["since"] for p in paused}) == 1, "la racha conserva cuándo empezó"
+    final = snapshots[-1]["classify"]
+    assert "paused" not in final, "al volver el cupo, deja de figurar en pausa"
+    quota = final["quota"]
+    assert quota["daily_limit"] == 200000 and quota["reviews_per_hour"] > 0 and quota["tokens_per_review"] > 0
+    assert report["run"]["failed"] == 0 and report["coverage"]["reviews"] == store.stats()["analyzed"] > 0
+
+
+def test_resuming_a_stopped_run_continues_where_it_left_off_and_never_repeats_work(store):
+    deep, apify, groq = engine(store)
+    plan = deep.plan(rows(), "Veterinarias", DeepParams(reviews_per_business=8))
+    run_id = store.create_run({"sector": "veterinarias", "reviews_per_business": 8, "max_stars": 3, "max_cost_usd": 1,
+                               "lead_ids": [b["lead_id"] for b in plan["businesses"]]})
+    stop = {"now": False}
+    deep.apify_factory = lambda: _stop_after(apify, stop)
+    first = deep.run(run_id, plan, max_cost_usd=1, should_stop=lambda: stop["now"])
+    store.finish_run(run_id, "stopped", report=first)
+    spent = store.get_run(run_id)["cost_usd"]
+    assert first["run"]["stopped"] and spent > 0 and groq.classify_calls == 0
+
+    deep.apify_factory = lambda: apify
+    report = deep.resume_sector(run_id)
+    assert not report["run"]["stopped"] and report["coverage"]["businesses"] == 3
+    assert report["coverage"]["reviews"] == store.stats()["analyzed"] > 0, "clasificó lo que había quedado pendiente"
+    assert report["run"]["cost_usd"] >= spent and store.get_run(run_id)["cost_usd"] >= spent, "suma lo gastado antes"
+    assert report["discovery"]["analyzed"] == 3
+
+    paid, classified = len(apify.inputs), groq.classify_calls
+    again = deep.resume_sector(run_id)  # ya estaba todo: no se paga ni se clasifica de nuevo
+    assert len(apify.inputs) == paid and groq.classify_calls == classified
+    assert again["coverage"]["reviews"] == report["coverage"]["reviews"]
+
+
+def test_a_run_that_never_chose_its_businesses_cannot_be_resumed(store):
+    deep, _, _ = engine(store)
+    run_id = store.create_run({"sector": "veterinarias", "lead_ids": []})
+    with pytest.raises(DeepError, match="antes de elegir los negocios"):
+        deep.resume_sector(run_id)

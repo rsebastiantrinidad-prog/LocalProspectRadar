@@ -62,13 +62,14 @@ Queda en http://127.0.0.1:8000 (solo local) y la documentación interactiva en h
 | `GET /api/searches/{id}/results` | Resultados con filtros (`min_score`, `only_no_web`, `category`, `saved`) |
 | `POST /api/searches/{id}/save` | Guarda resultados elegidos en Mis prospectos |
 | `GET /api/searches/{id}/export` | Exporta resultados a `xlsx` o `csv` |
-| `GET /api/prospects`, `POST /api/prospects/remove`, `GET /api/prospects/export` | Mis prospectos (con estado, nota y desde cuándo está en esa columna) |
-| `PATCH /api/prospects/{id}`, `GET /api/prospects/{id}/events` | Mover de columna o cambiar la nota; historial de cambios |
+| `GET /api/prospects`, `POST /api/prospects/remove`, `GET /api/prospects/export` | Mis prospectos (con estado, desde cuándo está en esa columna y la última nota con su fecha) |
+| `PATCH /api/prospects/{id}`, `GET /api/prospects/{id}/events` | Mover de columna; historial de cambios de estado |
+| `GET`/`POST /api/prospects/{id}/notes`, `PATCH /api/prospects/{id}/notes/{nota}` | Historial de notas con fecha (la más nueva primero); editar una nota conserva cuándo se escribió y registra cuándo se corrigió |
 | `GET /api/active` | Búsqueda en curso (para reengancharse tras recargar la página) |
 | `GET /api/logs`, `GET /api/logs/tail` | Visor de logs |
 | `GET /api/sector?run_ids=1,2` | **Análisis básico del sector** (sin costo ni IA): digitalización, reputación, rubros, temas y candidatos a dolor |
 | `POST /api/zone/preview` | Zona a recorrer (forma, puntos de la grilla y cantidad de búsquedas) para dibujarla antes de buscar |
-| `GET /api/integrations` | Qué claves están configuradas (Apify, Groq). Nunca devuelve las claves |
+| `GET /api/integrations` | Qué claves están configuradas (Apify, Groq), si Groq cortó por cupo diario (`quota`) y cuánto queda estimado (`budget`). Nunca devuelve las claves |
 | `GET /api/config`, `GET /api/stats`, `GET /api/health` | Valores por defecto, métricas y estado |
 
 Las búsquedas corren en un proceso aparte (la misma CLI de siempre), así que Playwright no comparte
@@ -105,7 +106,23 @@ Para leer reseñas completas se usa un proveedor externo; Maps sin sesión solo 
 | `POST /api/sector/context` | Datos públicos del rubro y su zona para cruzar con las reseñas (ver abajo) |
 | `GET /api/sector/deep`, `GET /api/sector/deep/{id}` | Corridas, progreso por etapa e informe |
 | `POST /api/sector/deep/{id}/stop` | Detiene y arma un informe parcial con lo ya analizado |
+| `POST /api/sector/deep/{id}/resume` | **Reanuda** un análisis detenido, interrumpido o con error: mismos negocios (no vuelve a relevar en Maps), baja solo las reseñas que falten, clasifica las pendientes y suma el gasto a lo ya hecho. En la pantalla es el botón "Reanudar análisis" |
 | `GET /api/sector/deep/{id}/problem?theme=&problem=` | Toda la evidencia de un problema (citas con negocio, estrellas y fecha) |
+
+### Cupo diario de Groq
+
+El plan gratuito de Groq tiene un cupo de **200.000 tokens por día** para `gpt-oss-120b`, que se recarga de a poco
+(~8.300 tokens por hora), no a una hora fija. Groq no informa cuánto queda, así que la app lleva la cuenta
+(`deep/budget.py`, tablas `llm_usage` y `llm_limits` en `deep.db`): cada llamada registra lo que Groq descuenta
+(el prompt más el máximo de respuesta pedido, ~290 tokens por reseña en lotes de 15) y cada corte de Groq
+("Used 199241") calibra la cuenta.
+
+- **Antes de empezar**, la estimación dice si el análisis entra en el cupo de hoy. Si no entra, avisa cuánto
+  tardaría lo que falta, a qué hora entraría completo y propone achicarlo (menos negocios o menos reseñas por
+  negocio) para no pagar en Apify reseñas que no se van a poder leer.
+- **Si se acaba durante un análisis**, queda en pausa visible (cuenta regresiva, ritmo real, aviso en la barra
+  lateral y en todas las pantallas) y sigue solo a medida que se recarga el cupo. Esperar no gasta reintentos: no
+  se pierden lotes. Detener corta al instante; lo pendiente se clasifica la próxima vez.
 
 ### Datos públicos para cruzar
 

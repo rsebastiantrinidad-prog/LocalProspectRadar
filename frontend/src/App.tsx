@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
-import { api, type Integrations } from "./api";
+import { api, type GroqQuota, type Integrations } from "./api";
+import { clock } from "./format";
 import { DeepPage } from "./deep/DeepPage";
 import { ProspectsPage } from "./prospects/ProspectsPage";
 import { SearchesPage } from "./search/SearchesPage";
@@ -56,18 +57,58 @@ const PAGES: { page: Page; label: string }[] = [
   { page: "sector", label: "Análisis del sector" },
 ];
 
-function Sidebar({ page }: { page: Page }) {
+export const INTEGRATIONS_POLL_MS = 20_000;
+
+// Estado de la API y de los servicios externos, consultado cada tanto: si Groq se queda sin cupo diario
+// tiene que verse aunque la página esté abierta hace horas.
+function useIntegrations() {
   const [integrations, setIntegrations] = useState<Integrations | null>(null);
   const [apiDown, setApiDown] = useState(false);
   useEffect(() => {
-    api.integrations().then(setIntegrations).catch(() => setApiDown(true));
+    let alive = true;
+    const load = () => api.integrations()
+      .then((i) => { if (alive) { setIntegrations(i); setApiDown(false); } })
+      .catch(() => alive && setApiDown(true));
+    load();
+    const timer = setInterval(load, INTEGRATIONS_POLL_MS);
+    return () => { alive = false; clearInterval(timer); };
   }, []);
-  const line = (ok: boolean | undefined, text: string) => (
-    <div className="status-line">
-      <span className={`dot ${ok == null ? "" : ok ? "ok" : "bad"}`} />
-      {text}
+  return { integrations, apiDown };
+}
+
+const QUOTA_SEEN = "lpr.quota.seen";
+
+// Aviso global: el análisis del sector no avanza aunque la API esté conectada.
+function QuotaToast({ quota }: { quota: GroqQuota | null | undefined }) {
+  const [seen, setSeen] = useState<string | null>(() => {
+    try { return sessionStorage.getItem(QUOTA_SEEN); } catch { return null; }
+  });
+  if (!quota || seen === quota.since) return null;
+  const close = () => {
+    setSeen(quota.since);
+    try { sessionStorage.setItem(QUOTA_SEEN, quota.since); } catch { /* sin almacenamiento */ }
+  };
+  return (
+    <div className="toast warning" role="status" aria-label="Sin cupo de Groq">
+      <div className="stack" style={{ gap: 4 }}>
+        <strong>Se terminó el cupo diario de Groq{quota.daily_limit ? ` (${quota.daily_limit.toLocaleString("es-AR")} tokens)` : ""}</strong>
+        <span>El análisis del sector queda en pausa: sigue solo a medida que se recarga el cupo (próximo intento a las {clock(quota.until)}). Lo ya clasificado está guardado.</span>
+        <a href="#/sector/analisis" onClick={close}>Ver el análisis en curso</a>
+      </div>
+      <button className="btn btn-ghost btn-sm" onClick={close} aria-label="Cerrar aviso">✕</button>
     </div>
   );
+}
+
+function Sidebar({ page, integrations, apiDown }: { page: Page; integrations: Integrations | null; apiDown: boolean }) {
+  const line = (ok: boolean | undefined, text: ReactNode, tone?: "warn") => (
+    <div className="status-line">
+      <span className={`dot ${tone ?? (ok == null ? "" : ok ? "ok" : "bad")}`} />
+      <span>{text}</span>
+    </div>
+  );
+  const quota = integrations?.groq.quota;
+  const budget = integrations?.groq.configured ? integrations.groq.budget : null;
   return (
     <aside className="sidebar">
       <div className="brand">
@@ -86,7 +127,14 @@ function Sidebar({ page }: { page: Page }) {
       <div className="sidebar-footer">
         {apiDown ? line(false, "API sin conexión") : line(integrations ? true : undefined, "API conectada")}
         {line(integrations?.apify.configured, integrations?.apify.configured === false ? "Apify sin configurar" : "Apify")}
-        {line(integrations?.groq.configured, integrations?.groq.configured === false ? "Groq sin configurar" : `Groq${integrations?.groq.model ? ` · ${integrations.groq.model.replace("openai/", "")}` : ""}`)}
+        {quota
+          ? line(true, <>Groq sin cupo diario<span className="status-sub">próximo intento {clock(quota.until)}</span></>, "warn")
+          : line(integrations?.groq.configured, integrations?.groq.configured === false ? "Groq sin configurar" : (
+            <>
+              {`Groq${integrations?.groq.model ? ` · ${integrations.groq.model.replace("openai/", "")}` : ""}`}
+              {budget && <span className="status-sub">~{budget.available.toLocaleString("es-AR")} tokens disponibles hoy</span>}
+            </>
+          ))}
       </div>
     </aside>
   );
@@ -94,6 +142,7 @@ function Sidebar({ page }: { page: Page }) {
 
 export function App() {
   const route = useRoute();
+  const { integrations, apiDown } = useIntegrations();
   let content: ReactNode;
   if (route.page === "sector") content = <DeepPage runId={route.runId} sub={route.sub ?? null} go={go} />;
   else if (route.page === "prospectos") content = <ProspectsPage go={go} />;
@@ -101,8 +150,9 @@ export function App() {
   else content = <SearchPage go={go} />;
   return (
     <div className="app">
-      <Sidebar page={route.page} />
+      <Sidebar page={route.page} integrations={integrations} apiDown={apiDown} />
       <main className="main">{content}</main>
+      <QuotaToast quota={integrations?.groq.quota} />
     </div>
   );
 }

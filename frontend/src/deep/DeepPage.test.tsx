@@ -166,6 +166,115 @@ describe("análisis del sector", () => {
     expect(screen.getByRole("button", { name: "Iniciar análisis" })).toBeDisabled();
   });
 
+  it("antes de gastar avisa si el análisis no entra en el cupo de Groq de hoy y lo achica con un clic", async () => {
+    const user = userEvent.setup();
+    const plan = (businesses: number) => ({
+      daily_limit: 200000, available: 29000, per_hour: 8333, calibrated: false, tokens_per_review: 290,
+      reviews: businesses * 27, tokens_needed: businesses * 27 * 290, fits: businesses * 27 <= 100, reviews_now: 100,
+      extra_s: Math.max(0, Math.round((businesses * 27 * 290 - 29000) / (200000 / 86400))),
+      wait_s: businesses * 27 * 290 <= 29000 ? 0 : Math.round((businesses * 27 * 290 - 29000) / (200000 / 86400)),
+      suggest: businesses * 27 <= 100 ? null : { max_businesses: 3, reviews_per_business: null },
+    });
+    const calls = mockApi({
+      ...base,
+      "GET /api/sector/deep": () => ({ json: [] }),
+      "POST /api/sector/deep/estimate": (body) => ({ json: { ...ESTIMATE, groq: plan((body as { max_businesses: number }).max_businesses) } }),
+    });
+    render(<App />);
+    await user.type(await screen.findByLabelText("Rubro"), "veterinarias");
+    await user.type(screen.getByLabelText("Coordenada central"), "-31.42, -64.18");
+
+    const box = await screen.findByRole("group", { name: "Cupo de Groq" });
+    expect(within(box).getByText("~29.000 de 200.000 tokens disponibles (estimado)")).toBeInTheDocument();
+    expect(within(box).getByText(/No entra en el cupo de hoy\./)).toBeInTheDocument();
+    expect(within(box).getByText(/quedan ~29\.000: alcanzan para unas 100/)).toBeInTheDocument();
+    expect(within(box).getByText(/O esperá hasta las \d{2}:\d{2}/)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /aunque no entre en el cupo de Groq de hoy/ })).toBeInTheDocument();
+
+    await user.click(within(box).getByRole("button", { name: "Analizar 3 negocios" }));
+    expect(screen.getByLabelText("Negocios a analizar")).toHaveValue(3);
+    await waitFor(() => expect(calls.filter((c) => c.path === "/api/sector/deep/estimate").at(-1)?.body).toMatchObject({ max_businesses: 3 }));
+    expect(await within(screen.getByRole("group", { name: "Cupo de Groq" })).findByText(/Entra: necesita hasta 23\.490 tokens/)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /Confirmo usar hasta USD 0,46 de mi crédito de Apify\.$/ })).toBeInTheDocument();
+  });
+
+  it("sin cupo diario de Groq lo avisa en todas partes: pausa con cuenta regresiva, ritmo real y estado en la barra lateral", async () => {
+    const user = userEvent.setup();
+    window.location.hash = "#/sector/3";
+    sessionStorage.clear();
+    const now = Date.now();
+    const iso = (ms: number) => new Date(now + ms).toISOString();
+    const quota = { since: iso(-20 * 60_000), until: iso(7 * 60_000), daily_limit: 200000 };
+    mockApi({
+      ...base,
+      "GET /api/integrations": () => ({ json: { apify: { configured: true }, groq: { configured: true, model: "openai/gpt-oss-120b", quota } } }),
+      "GET /api/sector/deep": () => ({ json: [run("running")] }),
+      "GET /api/sector/deep/3": () => ({ json: run("running", { progress: {
+        stage: "classify", fetch: { runs_done: 25, runs_total: 25, reviews: 2372, cost_usd: 0.88 },
+        classify: { done: 105, total: 1894, per_minute: 2.5, eta_s: 42413,
+          paused: { reason: "daily", since: quota.since, at: iso(-3 * 60_000), until: quota.until },
+          quota: { daily_limit: 200000, since: quota.since, tokens_per_review: 286, reviews_per_hour: 29.1, eta_s: 221000 } },
+      } }) }),
+    });
+    render(<App />);
+
+    // en el análisis: no "trabajando", sino en pausa hasta el próximo intento
+    const pause = (await screen.findByText(/Se terminó el cupo diario de Groq \(200\.000 tokens por día\)/)).closest(".alert") as HTMLElement;
+    expect(within(pause).getByText(/el próximo intento es a las/)).toBeInTheDocument();
+    expect(within(pause).getByRole("progressbar", { name: "Próximo intento" })).toHaveAttribute("aria-valuenow", "30");
+    expect(within(pause).getByText(/Con este cupo avanza unas 29 reseñas por hora: faltan/)).toBeInTheDocument();
+    expect(screen.getByText(/105 de 1\.894 reseñas · en pausa: sin cupo de Groq/)).toBeInTheDocument();
+    expect(screen.getByText(/al ritmo del cupo diario: ~29 por hora/)).toBeInTheDocument();
+    expect(screen.queryByText(/por minuto/)).toBeNull();
+
+    // la barra lateral ya no dice "Groq" en verde como si funcionara
+    expect(await screen.findByText("Groq sin cupo diario")).toBeInTheDocument();
+    expect(screen.getByText(/^próximo intento \d{2}:\d{2}$/)).toBeInTheDocument();
+
+    // aviso flotante, visible en cualquier sección; se cierra y no vuelve en la misma racha
+    const toast = screen.getByRole("status", { name: "Sin cupo de Groq" });
+    expect(within(toast).getByText(/Se terminó el cupo diario de Groq \(200\.000 tokens\)/)).toBeInTheDocument();
+    await user.click(within(toast).getByRole("button", { name: "Cerrar aviso" }));
+    expect(screen.queryByRole("status", { name: "Sin cupo de Groq" })).toBeNull();
+    expect(sessionStorage.getItem("lpr.quota.seen")).toBe(quota.since);
+  });
+
+  it("un análisis interrumpido se reanuda con un botón y vuelve a mostrar el progreso hasta terminar", async () => {
+    const user = userEvent.setup();
+    window.location.hash = "#/sector/3";
+    const calls = mockApi({
+      ...base,
+      "GET /api/sector/deep": () => ({ json: [run("stopped")] }),
+      "GET /api/sector/deep/3": [
+        () => ({ json: run("stopped", { cost_usd: 0.88 }) }),
+        () => ({ json: run("running", { progress: { stage: "classify", classify: { done: 135, total: 1894 } } }) }),
+        () => ({ json: run("done", { cost_usd: 0.88, progress: { stage: "done" }, report: REPORT }) }),
+      ],
+      "POST /api/sector/deep/3/resume": () => ({ status: 202, json: run("running", { progress: { stage: "classify", classify: { done: 135, total: 1894 } } }) }),
+    });
+    render(<App />);
+
+    expect(await screen.findByText("Análisis interrumpido")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Reanudar análisis" }));
+    expect(calls.some((c) => c.method === "POST" && c.path === "/api/sector/deep/3/resume")).toBe(true);
+    expect(await screen.findByText("135 de 1.894 reseñas", { selector: ".step-detail" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Detener" })).toBeEnabled();
+    await waitFor(() => expect(screen.getByText("Personal grosero")).toBeInTheDocument(), { timeout: 8000 }); // terminó: informe
+  });
+
+  it("sin negocios elegidos no se puede reanudar", async () => {
+    window.location.hash = "#/sector/3";
+    mockApi({
+      ...base,
+      "GET /api/sector/deep": () => ({ json: [run("stopped")] }),
+      "GET /api/sector/deep/3": () => ({ json: run("stopped", { params: { ...RUN_PARAMS, lead_ids: [] } }) }),
+    });
+    render(<App />);
+    expect(await screen.findByText("Análisis interrumpido")).toBeInTheDocument();
+    expect(screen.getByText(/volvé a estimar para completarlo/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reanudar análisis" })).toBeNull();
+  });
+
   it("un análisis detenido muestra el informe parcial", async () => {
     window.location.hash = "#/sector/3";
     mockApi({

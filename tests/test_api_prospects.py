@@ -39,8 +39,40 @@ def test_moving_a_prospect_through_the_board_keeps_its_history(make_client):
     history = [e["status"] for e in client.get(f"/api/prospects/{lead}/events").json()]
     assert history == ["propuesta", "contactado", "pendiente"]
 
-    cleared = client.patch(f"/api/prospects/{lead}", json={"note": ""}).json()
-    assert cleared["note"] is None
+    unchanged = client.patch(f"/api/prospects/{lead}", json={"note": ""}).json()
+    assert unchanged["note"] == "Llamar el lunes" and unchanged["notes_count"] == 1, "las notas son historial: no se borran así"
+
+
+def test_notes_are_a_dated_history_that_can_be_edited(make_client):
+    client, _, ids = saved_prospects(make_client)
+    lead = ids[0]
+    assert client.get(f"/api/prospects/{lead}/notes").json() == []
+    first = client.post(f"/api/prospects/{lead}/notes", json={"text": "  Atendió la dueña  "})
+    assert first.status_code == 201
+    first = first.json()
+    assert first["text"] == "Atendió la dueña" and first["created_at"] and first["updated_at"] is None
+    second = client.post(f"/api/prospects/{lead}/notes", json={"text": "Pidió presupuesto de web"}).json()
+
+    notes = client.get(f"/api/prospects/{lead}/notes").json()
+    assert [n["text"] for n in notes] == ["Pidió presupuesto de web", "Atendió la dueña"], "la más nueva primero"
+    card = next(p for p in client.get("/api/prospects").json() if p["id"] == lead)
+    assert card["note"] == "Pidió presupuesto de web" and card["note_at"] == second["created_at"] and card["notes_count"] == 2
+
+    # editar: conserva cuándo se escribió y registra cuándo se corrigió
+    edited = client.patch(f"/api/prospects/{lead}/notes/{first['id']}", json={"text": "Atendió la dueña, Marta"}).json()
+    assert edited["text"] == "Atendió la dueña, Marta" and edited["created_at"] == first["created_at"] and edited["updated_at"]
+    same = client.patch(f"/api/prospects/{lead}/notes/{first['id']}", json={"text": "Atendió la dueña, Marta"}).json()
+    assert same["updated_at"] == edited["updated_at"], "sin cambios no cuenta como edición"
+
+    # validaciones
+    assert client.post(f"/api/prospects/{lead}/notes", json={"text": "   "}).status_code == 422
+    assert client.post("/api/prospects/no-existe/notes", json={"text": "hola"}).status_code == 404
+    assert client.patch(f"/api/prospects/{ids[1]}/notes/{first['id']}", json={"text": "x"}).status_code == 404, "nota de otro prospecto"
+    assert client.get("/api/prospects/no-existe/notes").status_code == 404
+
+    # quitar el prospecto borra sus notas
+    client.post("/api/prospects/remove", json={"ids": [lead]})
+    assert client.get(f"/api/prospects/{lead}/notes").status_code == 404
 
 
 def test_prospect_updates_are_validated(make_client):

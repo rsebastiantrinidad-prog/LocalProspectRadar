@@ -1,9 +1,57 @@
 import { useEffect, useMemo, useState } from "react";
 
-import { api, type DeepRun, type SectorEstimate, type SectorIn, type ZonePreview } from "../api";
+import { api, type DeepRun, type GroqPlan, type SectorEstimate, type SectorIn, type ZonePreview } from "../api";
 import { Alert, Card, Spinner } from "../components/ui";
-import { minutes, num, usd } from "../format";
+import { clock, minutes, num, seconds, usd } from "../format";
 import { MapView, type MapZone } from "../search/MapView";
+
+// Antes de gastar en Apify: ¿alcanza el cupo diario de Groq para leer todo lo que se va a comprar?
+function GroqQuota({ g, onFit }: { g: GroqPlan; onFit: (patch: { max_businesses?: number; reviews_per_business?: number }) => void }) {
+  const until = g.wait_s ? clock(new Date(Date.now() + g.wait_s * 1000).toISOString()) : null;
+  return (
+    <div className={`quota-box${g.fits ? "" : " short"}`} role="group" aria-label="Cupo de Groq">
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <span className="filter-label">Cupo diario de Groq (gratis)</span>
+        <span className="small muted">~{num(g.available)} de {num(g.daily_limit)} tokens disponibles{g.calibrated ? "" : " (estimado)"}</span>
+      </div>
+      <div className="quota-bar" aria-hidden>
+        <span className="quota-available" style={{ width: `${Math.min(100, (g.available / g.daily_limit) * 100)}%` }} />
+        <span className="quota-needed" style={{ left: `${Math.min(100, (g.tokens_needed / g.daily_limit) * 100)}%` }} />
+      </div>
+      {g.fits ? (
+        <span className="small muted">
+          Entra: necesita hasta {num(g.tokens_needed)} tokens ({num(g.reviews)} reseñas a ~{num(g.tokens_per_review)} cada una).
+        </span>
+      ) : (
+        <Alert kind="warning">
+          <div className="stack" style={{ gap: 8 }}>
+            <span>
+              <strong>No entra en el cupo de hoy.</strong> Necesita hasta {num(g.tokens_needed)} tokens ({num(g.reviews)} reseñas)
+              y quedan ~{num(g.available)}: alcanzan para unas {num(g.reviews_now)}. Lo demás se pagaría en Apify y quedaría
+              esperando la recarga del cupo (~{num(g.per_hour)} tokens por hora): unas {seconds(g.extra_s)} más.
+              {g.wait_s != null ? ` O esperá hasta las ${until} (en ${seconds(g.wait_s)}): ahí entra completo.` : " Ni con el cupo lleno de un día entra completo: conviene achicarlo."}
+            </span>
+            {(g.suggest?.max_businesses || g.suggest?.reviews_per_business) && (
+              <div className="row wrap" style={{ gap: 8 }}>
+                <span className="small">Para que entre hoy:</span>
+                {g.suggest.max_businesses && (
+                  <button className="btn btn-secondary btn-sm" onClick={() => onFit({ max_businesses: g.suggest!.max_businesses! })}>
+                    Analizar {g.suggest.max_businesses} negocios
+                  </button>
+                )}
+                {g.suggest.reviews_per_business && (
+                  <button className="btn btn-secondary btn-sm" onClick={() => onFit({ reviews_per_business: g.suggest!.reviews_per_business! })}>
+                    {g.suggest.reviews_per_business} reseñas por negocio
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </Alert>
+      )}
+    </div>
+  );
+}
 
 const DEFAULTS = { radius_km: 3, discover_limit: 60, max_businesses: 25, reviews_per_business: 30, max_stars: 3, min_negatives: 3 };
 const DISCOVER_STEP_KM = 2; // la misma separación que usa el relevamiento del sector
@@ -86,6 +134,8 @@ export function NewAnalysis({ running, onStarted, onOpen }: {
   const canStart = ready && !!est && !zone.error && accepted && cost > 0 && !blocked && !starting;
 
   const set = (key: keyof Numbers) => (v: number) => { setNums((n) => ({ ...n, [key]: v })); setMaxCost(null); setAccepted(false); };
+  const fit = (patch: Partial<Numbers>) => { setNums((n) => ({ ...n, ...patch })); setMaxCost(null); setAccepted(false); };
+  const short = est?.groq && !est.groq.fits;
 
   async function start() {
     setStarting(true);
@@ -147,6 +197,7 @@ export function NewAnalysis({ running, onStarted, onOpen }: {
                   <div className="stat-hint">relevar {minutes(est.minutes.discover)} · analizar {minutes(est.minutes.analysis)}</div></div>
               </div>
               <span className="small faint">Es el máximo: solo se compran las reseñas negativas que existan y las que ya tenés guardadas no se vuelven a pagar.</span>
+              {est.groq && <GroqQuota g={est.groq} onFit={fit} />}
               {missing.length > 0 && <Alert kind="error">Falta configurar <strong>{missing.join(" y ")}</strong> en el archivo <code>.env</code>.</Alert>}
               {est.busy.search && <Alert kind="warning">Hay una búsqueda de negocios en curso: el buscador de Maps corre de a uno. Esperá a que termine.</Alert>}
               {running && (
@@ -162,7 +213,7 @@ export function NewAnalysis({ running, onStarted, onOpen }: {
                 </div>
                 <label className="check" style={{ maxWidth: 360 }}>
                   <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} disabled={cost <= 0} />
-                  <span>Confirmo usar hasta <strong>{usd(cost)}</strong> de mi crédito de Apify.</span>
+                  <span>Confirmo usar hasta <strong>{usd(cost)}</strong> de mi crédito de Apify{short ? ", aunque no entre en el cupo de Groq de hoy" : ""}.</span>
                 </label>
               </div>
               {cost < est.max_cost_usd && cost > 0 && (

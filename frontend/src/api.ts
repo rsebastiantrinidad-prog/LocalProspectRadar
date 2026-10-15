@@ -47,6 +47,9 @@ export interface Reputation {
   reviews: { stars: number | null; date: string | null; text: string | null; owner_replied: boolean }[];
 }
 
+// Nota de un prospecto: queda en su historial con la fecha; si se corrige, también la fecha de edición.
+export interface ProspectNote { id: number; text: string; created_at: string; updated_at: string | null }
+
 export interface Lead {
   id: string;
   name: string;
@@ -67,7 +70,9 @@ export interface Lead {
   reputation?: Reputation | null;
   // solo en Mis prospectos
   status?: ProspectStatus;
-  note?: string | null;
+  note?: string | null;            // la última nota
+  note_at?: string | null;         // cuándo se escribió (o editó) la última nota
+  notes_count?: number;
   status_updated_at?: string | null;
 }
 
@@ -128,9 +133,27 @@ export interface Activity {
   text: string;
 }
 
+// Si Groq cortó por cupo diario: desde cuándo y hasta cuándo se espera el próximo intento.
+export interface GroqQuota { since: string; until: string; daily_limit: number | null }
+
+// Cuenta propia de lo que queda del cupo diario de Groq (Groq no lo informa).
+export interface GroqBudget { daily_limit: number; available: number; per_hour: number; calibrated: boolean }
+
 export interface Integrations {
   apify: { configured: boolean };
-  groq: { configured: boolean; model: string | null };
+  groq: { configured: boolean; model: string | null; quota?: GroqQuota | null; budget?: GroqBudget | null };
+}
+
+// ¿Entra el análisis en el cupo de hoy? Si no, cuánto tardaría lo que falta y cómo achicarlo.
+export interface GroqPlan extends GroqBudget {
+  tokens_per_review: number;
+  reviews: number;            // reseñas a clasificar (tope)
+  tokens_needed: number;
+  fits: boolean;
+  reviews_now: number;        // cuántas entran ahora
+  extra_s: number;            // si arranca igual: lo que no entra avanza al ritmo de la recarga
+  wait_s: number | null;      // o esperar a tener el cupo para todo (null: no entra ni con un día de cupo)
+  suggest: { max_businesses: number | null; reviews_per_business: number | null } | null;
 }
 
 // Análisis del sector: un rubro alrededor de un punto. El análisis releva sus propios negocios en Maps.
@@ -153,6 +176,7 @@ export interface SectorEstimate {
   minutes: { discover: number; analysis: number; total: number };
   integrations: { apify: boolean; groq: boolean };
   busy: { search: boolean; deep: number | null };
+  groq?: GroqPlan;
 }
 
 export type Stage = "discover" | "fetch" | "classify" | "merge" | "report" | "done";
@@ -161,7 +185,13 @@ export interface DeepProgress {
   stage?: Stage;
   discover?: { found: number; limit: number; phase?: string; search: { current: number; total: number } };
   fetch?: { runs_done: number; runs_total: number; reviews: number; cost_usd: number };
-  classify?: { done: number; total: number; tokens?: number; elapsed_s?: number; per_minute?: number | null; eta_s?: number | null };
+  classify?: {
+    done: number; total: number; tokens?: number; elapsed_s?: number; per_minute?: number | null; eta_s?: number | null;
+    // esperando cupo de Groq: "at" = empezó esta espera, "until" = próximo intento, "since" = empezó la racha
+    paused?: { reason: "daily" | "minute"; since: string; at: string; until: string };
+    // una vez sin cupo diario, el ritmo real lo pone la recarga del cupo
+    quota?: { daily_limit: number | null; since: string; tokens_per_review?: number; reviews_per_hour?: number; eta_s?: number };
+  };
   fetch_errors?: string[];
 }
 
@@ -391,6 +421,10 @@ export const api = {
   results: (id: number) => request<Lead[]>(`/api/searches/${id}/results`),
   saveResults: (id: number, ids: string[]) => request<{ saved: number }>(`/api/searches/${id}/save`, post({ ids })),
   prospects: () => request<Lead[]>("/api/prospects"),
+  prospectNotes: (id: string) => request<ProspectNote[]>(`/api/prospects/${encodeURIComponent(id)}/notes`),
+  addNote: (id: string, text: string) => request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes`, post({ text })),
+  editNote: (id: string, noteId: number, text: string) =>
+    request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes/${noteId}`, { method: "PATCH", body: JSON.stringify({ text }) }),
   updateProspect: (id: string, body: { status?: ProspectStatus; note?: string }) =>
     request<Lead>(`/api/prospects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
   prospectEvents: (id: string) => request<ProspectEvent[]>(`/api/prospects/${encodeURIComponent(id)}/events`),
@@ -410,6 +444,7 @@ export const api = {
   estimate: (body: SectorIn) => request<SectorEstimate>("/api/sector/deep/estimate", post(body)),
   start: (body: SectorIn & { max_cost_usd: number }) => request<DeepRun>("/api/sector/deep", post(body)),
   stop: (id: number) => request<{ id: number; stopping: boolean }>(`/api/sector/deep/${id}/stop`, post({})),
+  resume: (id: number) => request<DeepRun>(`/api/sector/deep/${id}/resume`, post({})),
   problem: (id: number, theme: string, problem: string) =>
     request<{ theme: string; problem: string; quotes: Quote[] }>(
       `/api/sector/deep/${id}/problem?${new URLSearchParams({ theme, problem })}`,

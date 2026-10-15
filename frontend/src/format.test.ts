@@ -19,6 +19,10 @@ describe("formatos", () => {
     expect(minutes(80)).toBe("~1 h 20 min");
     expect(seconds(42)).toBe("42 s");
     expect(seconds(200)).toBe("3 min 20 s");
+    expect(seconds(5400)).toBe("1 h 30 min");
+    expect(seconds(3599.9)).toBe("60 min");
+    expect(seconds(221_000)).toBe("2 días 13 h");
+    expect(seconds(86_400)).toBe("1 día");
   });
 
   it("una fecha sin hora no cambia de día por la zona horaria", () => {

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from gmaps_scraper.config import DEFAULT_ZOOM, GRID_STEP_KM
 from gmaps_scraper.core.grid import GeoPoint, bbox_from_center, parse_coordinate
@@ -193,8 +193,10 @@ class LeadOut(BaseModel):
     saved: Optional[bool] = Field(None, description="Solo en resultados: ya está en Mis prospectos.")
     reputation: Optional[ReputationOut] = None
     status: Optional[str] = Field(None, description="Solo en Mis prospectos: columna del tablero.")
-    note: Optional[str] = None
     status_updated_at: Optional[str] = Field(None, description="Desde cuándo está en esa columna.")
+    note: Optional[str] = Field(None, description="La última nota.")
+    note_at: Optional[str] = Field(None, description="Cuándo se escribió (o editó) la última nota.")
+    notes_count: Optional[int] = None
 
 
 ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rechazado", "freezado"]
@@ -202,7 +204,25 @@ ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rec
 
 class ProspectUpdateIn(BaseModel):
     status: Optional[ProspectStatus] = None
-    note: Optional[str] = Field(None, max_length=4000, description="Nota libre; texto vacío la borra.")
+    note: Optional[str] = Field(None, max_length=4000, description="Si viene con texto, se suma al historial de notas.")
+
+
+class NoteIn(BaseModel):
+    text: str = Field(..., max_length=4000)
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("La nota está vacía")
+        return v.strip()
+
+
+class NoteOut(BaseModel):
+    id: int
+    text: str
+    created_at: str
+    updated_at: Optional[str] = None
 
 
 class ProspectEventOut(BaseModel):

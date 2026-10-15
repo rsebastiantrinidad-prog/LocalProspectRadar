@@ -31,8 +31,19 @@ export function minutes(value: number | null | undefined): string {
 export function seconds(value: number | null | undefined): string {
   if (value == null) return "—";
   if (value < 60) return `${Math.max(1, Math.round(value))} s`;
-  const m = Math.floor(value / 60);
-  const s = Math.round(value % 60);
+  if (value >= 86_400) { // esperas de cupo diario: días y horas
+    const hours = Math.round(value / 3600);
+    const d = Math.floor(hours / 24), h = hours % 24;
+    return `${d} ${d === 1 ? "día" : "días"}${h ? ` ${h} h` : ""}`;
+  }
+  if (value >= 3600) {
+    const mins = Math.round(value / 60);
+    const h = Math.floor(mins / 60), m = mins % 60;
+    return m ? `${h} h ${m} min` : `${h} h`;
+  }
+  const total = Math.round(value); // redondear antes de partir: 3599,9 s no puede dar "59 min 60 s"
+  const m = Math.floor(total / 60);
+  const s = total % 60;
   return s ? `${m} min ${s} s` : `${m} min`;
 }
 
@@ -54,6 +65,12 @@ export function monthYear(iso: string | null | undefined): string {
 export function dateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   return toDate(iso).toLocaleString(LOCALE, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+
+/** Hora del día, "18:25". */
+export function clock(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  return toDate(iso).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
 export function plural(n: number, one: string, many: string): string {
