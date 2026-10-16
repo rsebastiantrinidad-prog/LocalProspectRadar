@@ -168,6 +168,34 @@ describe("Mis prospectos", () => {
     expect(within(why).getByLabelText("Su Instagram")).toHaveValue("activo");
   });
 
+  it("la cruz de la tarjeta quita el prospecto, avisando que es irreversible y que se pierden sus notas", async () => {
+    const user = userEvent.setup();
+    const calls = mockApi({
+      ...base,
+      "GET /api/prospects": () => ({ json: [SOL, LUNA] }),
+      "POST /api/prospects/remove": () => ({ json: { removed: 1 } }),
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<App />);
+    await screen.findByRole("button", { name: "Abrir Clínica Luna" });
+
+    // si cancela, no se borra nada
+    await user.click(screen.getByRole("button", { name: "Quitar Clínica Luna de Mis prospectos" }));
+    const warning = confirm.mock.calls[0][0] as string;
+    expect(warning).toContain("Clínica Luna");
+    expect(warning).toContain("irreversible");
+    expect(warning).toContain("sus 2 notas");
+    expect(calls.some((c) => c.path === "/api/prospects/remove")).toBe(false);
+    expect(screen.getByRole("button", { name: "Abrir Clínica Luna" })).toBeInTheDocument();
+
+    // si confirma, desaparece del tablero y se pide a la API
+    confirm.mockReturnValue(true);
+    await user.click(screen.getByRole("button", { name: "Quitar Clínica Luna de Mis prospectos" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Abrir Clínica Luna" })).not.toBeInTheDocument());
+    expect(calls.find((c) => c.path === "/api/prospects/remove")?.body).toEqual({ ids: ["b"] });
+    expect(screen.getByRole("button", { name: "Abrir Veterinaria Sol" })).toBeInTheDocument();
+  });
+
   it("sin prospectos, explica cómo conseguirlos", async () => {
     mockApi({ ...base, "GET /api/prospects": () => ({ json: [] }) });
     render(<App />);

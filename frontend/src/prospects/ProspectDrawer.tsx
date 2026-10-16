@@ -4,6 +4,7 @@ import { api, type InstagramState, type Lead, type ProspectEvent, type ProspectN
 import { Alert, Spinner } from "../components/ui";
 import { dateTime, num, pct } from "../format";
 import { WEB } from "../search/web";
+import { removeWarning } from "./remove";
 import { ScoreSection } from "./score";
 import { daysSince, STATUS_BY_KEY, STATUSES } from "./statuses";
 
@@ -134,7 +135,7 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
   }
 
   async function remove() {
-    if (!window.confirm(`¿Quitar "${lead.name}" de Mis prospectos? Sigue disponible en la búsqueda donde apareció.`)) return;
+    if (!window.confirm(removeWarning(lead))) return;
     try {
       await api.removeProspects([lead.id]);
       onRemoved(lead.id);

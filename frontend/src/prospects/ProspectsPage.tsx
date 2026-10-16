@@ -6,6 +6,7 @@ import { Alert, Spinner } from "../components/ui";
 import { num, pct } from "../format";
 import { WEB } from "../search/web";
 import { ProspectDrawer } from "./ProspectDrawer";
+import { removeWarning } from "./remove";
 import { QUADRANT_ORDER, QUADRANTS, QuadrantChip } from "./score";
 import { daysSince, STATUSES } from "./statuses";
 
@@ -13,10 +14,13 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function Card({ lead, onOpen, onDragStart }: { lead: Lead; onOpen: () => void; onDragStart: (e: DragEvent) => void }) {
+function Card({ lead, onOpen, onRemove, onDragStart }: {
+  lead: Lead; onOpen: () => void; onRemove: () => void; onDragStart: (e: DragEvent) => void;
+}) {
   const rep = lead.reputation;
   const since = daysSince(lead.status_updated_at);
   return (
+    <div className="kanban-card-wrap">
     <button className="kanban-card" draggable onDragStart={onDragStart} onClick={onOpen} aria-label={`Abrir ${lead.name}`}>
       <span className="kanban-card-title">{lead.name}</span>
       <span className="small faint">{lead.detected_category ?? lead.query_category}</span>
@@ -38,6 +42,9 @@ function Card({ lead, onOpen, onDragStart }: { lead: Lead; onOpen: () => void; o
         </span>
       )}
     </button>
+    <button className="kanban-card-x" onClick={onRemove} aria-label={`Quitar ${lead.name} de Mis prospectos`}
+      title="Quitar de Mis prospectos (irreversible)">✕</button>
+    </div>
   );
 }
 
@@ -85,6 +92,19 @@ export function ProspectsPage({ go }: { go: Go }) {
       throw e;
     }
   }, [leads, replace]);
+
+  // quitar un prospecto borra su estado, historial y notas: se pide confirmar y se avisa que no se puede deshacer
+  const remove = useCallback(async (lead: Lead) => {
+    if (!window.confirm(removeWarning(lead))) return;
+    try {
+      await api.removeProspects([lead.id]);
+      setLeads((prev) => prev?.filter((l) => l.id !== lead.id) ?? prev);
+      setOpenId((id) => (id === lead.id ? null : id));
+      setError(null);
+    } catch (e) {
+      setError(`No se pudo quitar "${lead.name}": ${errorText(e)}`);
+    }
+  }, []);
 
   const onDrop = (status: ProspectStatus) => (e: DragEvent) => {
     e.preventDefault();
@@ -150,7 +170,7 @@ export function ProspectsPage({ go }: { go: Go }) {
                   </header>
                   <div className="kanban-cards">
                     {cards.map((l) => (
-                      <Card key={l.id} lead={l} onOpen={() => setOpenId(l.id)}
+                      <Card key={l.id} lead={l} onOpen={() => setOpenId(l.id)} onRemove={() => remove(l)}
                         onDragStart={(e) => { e.dataTransfer.setData("text/plain", l.id); e.dataTransfer.effectAllowed = "move"; }} />
                     ))}
                     {cards.length === 0 && <span className="kanban-empty">Arrastrá acá</span>}

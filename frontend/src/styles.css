@@ -407,6 +407,14 @@ details[open] > summary { margin-bottom: 10px; }
 }
 .kanban-count { background: var(--surface-3); color: var(--muted); border-radius: 999px; padding: 0 8px; font-size: 12px; font-family: var(--font); }
 .kanban-cards { display: flex; flex-direction: column; gap: 8px; padding: 0 10px 10px; flex: 1; }
+.kanban-card-wrap { position: relative; }
+.kanban-card-x {
+  position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; border-radius: 6px; border: 0; background: transparent;
+  color: var(--faint); font-size: 12px; line-height: 1; cursor: pointer; opacity: 0.55;
+}
+.kanban-card-wrap:hover .kanban-card-x, .kanban-card-x:focus-visible { opacity: 1; }
+.kanban-card-x:hover { background: var(--red-soft); color: var(--red); }
+.kanban-card-title { padding-right: 20px; }
 .kanban-card {
   display: flex; flex-direction: column; gap: 5px; text-align: left; width: 100%;
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 11px;
