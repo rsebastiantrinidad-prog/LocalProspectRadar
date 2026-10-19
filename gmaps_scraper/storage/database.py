@@ -6,6 +6,7 @@
 - `prospect_status` / `prospect_events`: el seguimiento de cada prospecto (estado del tablero e historial
   de cambios).
 - `prospect_notes`: las notas de cada prospecto, una por vez que se anota algo, con su fecha (se pueden editar).
+- `prospect_meta`: lo que se le asigna a mano a cada prospecto: prioridad, tags y cuándo volver a contactarlo.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Optional, Union
 
 from gmaps_scraper.models import LeadRecord, Reputation, SampleReview, WebsiteType
+from gmaps_scraper.pipeline.follow_up import PRIORITIES, clean_date, clean_tags, follow_up
 from gmaps_scraper.pipeline.prospect_score import INSTAGRAM_STATES, score_prospect
 
 # Quejas leídas por negocio (del análisis profundo): {id: {"analyzed", "solvable", "info", "replied"}}.
@@ -104,6 +106,15 @@ CREATE TABLE IF NOT EXISTS prospect_notes (
 );
 CREATE INDEX IF NOT EXISTS idx_prospect_notes_id ON prospect_notes (id);
 
+-- Lo que se le asigna a mano a cada prospecto (mismo id que leads).
+CREATE TABLE IF NOT EXISTS prospect_meta (
+    id           TEXT PRIMARY KEY,
+    priority     TEXT,                        -- alta | media | baja (NULL = sin asignar)
+    tags         TEXT NOT NULL DEFAULT '[]',  -- JSON: lista de tags
+    next_contact TEXT,                        -- AAAA-MM-DD: cuándo volver a contactarlo
+    updated_at   TEXT NOT NULL
+);
+
 -- Señales que se cargan a mano (lo que no se puede leer solo), por negocio: hoy, si su Instagram está activo.
 CREATE TABLE IF NOT EXISTS manual_signals (
     id         TEXT PRIMARY KEY,
@@ -162,9 +173,11 @@ def _clean_rows(rows: Iterable[sqlite3.Row]) -> list[dict]:
 
 
 class LeadDatabase:
-    def __init__(self, path: Path | str, pains: Optional[PainsProvider] = None) -> None:
+    def __init__(self, path: Path | str, pains: Optional[PainsProvider] = None,
+                 clock: Optional[Callable[[], datetime]] = None) -> None:
         self.path = Path(path)
         self.pains = pains  # sin esto, el puntaje se calcula sin las quejas leídas (menos confianza)
+        self.clock = clock or (lambda: datetime.now(timezone.utc))  # para los avisos de seguimiento
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), timeout=15)
@@ -222,6 +235,7 @@ class LeadDatabase:
             self.conn.executemany("DELETE FROM prospect_status WHERE id = ?", ids)
             self.conn.executemany("DELETE FROM prospect_events WHERE id = ?", ids)
             self.conn.executemany("DELETE FROM prospect_notes WHERE id = ?", ids)
+            self.conn.executemany("DELETE FROM prospect_meta WHERE id = ?", ids)
         return cur.rowcount if cur.rowcount >= 0 else len(ids)
 
     def saved_ids(self) -> set[str]:
@@ -262,15 +276,18 @@ class LeadDatabase:
     # ------------------------------------------------------------------ Seguimiento de prospectos
 
     def _attach_status(self, rows: list[dict]) -> list[dict]:
-        """Agrega `status` y `status_updated_at` (sin fila = pendiente) y la última nota con su fecha
-        (`note`, `note_at`, `notes_count`) a cada prospecto."""
+        """Agrega `status` y `status_updated_at` (sin fila = pendiente), la última nota con su fecha
+        (`note`, `note_at`, `notes_count`), lo asignado a mano (`priority`, `tags`, `next_contact`) y el aviso
+        de seguimiento (`follow_up`) a cada prospecto."""
         ids = [r["id"] for r in rows]
         found: dict[str, sqlite3.Row] = {}
         notes: dict[str, sqlite3.Row] = {}
+        meta: dict[str, sqlite3.Row] = {}
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             marks = ", ".join("?" for _ in chunk)
             found.update({r["id"]: r for r in self.conn.execute(f"SELECT * FROM prospect_status WHERE id IN ({marks})", chunk)})
+            meta.update({r["id"]: r for r in self.conn.execute(f"SELECT * FROM prospect_meta WHERE id IN ({marks})", chunk)})
             notes.update({r["id"]: r for r in self.conn.execute(
                 f"""SELECT n.id, n.text, COALESCE(n.updated_at, n.created_at) AS at, c.total
                     FROM prospect_notes n JOIN (SELECT id, MAX(seq) AS last, COUNT(*) AS total FROM prospect_notes
@@ -282,7 +299,50 @@ class LeadDatabase:
             r["note"] = note["text"] if note else None
             r["note_at"] = note["at"] if note else None
             r["notes_count"] = note["total"] if note else 0
+            m = meta.get(r["id"])
+            r["priority"] = m["priority"] if m else None
+            r["tags"] = json.loads(m["tags"]) if m else []
+            r["next_contact"] = m["next_contact"] if m else None
+        now = self.clock()
+        for r in rows:
+            r["follow_up"] = follow_up(r["status"], r["status_updated_at"], r["note_at"], r["next_contact"], now)
         return rows
+
+    # ------------------------------------------------------------------ Prioridad, tags y recontacto
+
+    _UNCHANGED = object()
+
+    def set_meta(self, lead_id: str, priority=_UNCHANGED, tags=_UNCHANGED, next_contact=_UNCHANGED) -> bool:
+        """Cambia lo que se pase (lo demás queda como estaba). Vacío o None borra ese dato.
+        Devuelve False si el prospecto no existe."""
+        if self.conn.execute("SELECT 1 FROM leads WHERE id = ?", (lead_id,)).fetchone() is None:
+            return False
+        row = self.conn.execute("SELECT * FROM prospect_meta WHERE id = ?", (lead_id,)).fetchone()
+        data = {"priority": row["priority"] if row else None,
+                "tags": json.loads(row["tags"]) if row else [],
+                "next_contact": row["next_contact"] if row else None}
+        if priority is not self._UNCHANGED:
+            if priority and priority not in PRIORITIES:
+                raise ValueError(f"Prioridad desconocida: '{priority}'")
+            data["priority"] = priority or None
+        if tags is not self._UNCHANGED:
+            data["tags"] = clean_tags(tags or [])
+        if next_contact is not self._UNCHANGED:
+            data["next_contact"] = clean_date(next_contact)
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO prospect_meta (id, priority, tags, next_contact, updated_at) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET priority = excluded.priority, tags = excluded.tags,
+                       next_contact = excluded.next_contact, updated_at = excluded.updated_at""",
+                (lead_id, data["priority"], json.dumps(data["tags"], ensure_ascii=False), data["next_contact"], _now()))
+        return True
+
+    def follow_ups(self) -> list[dict]:
+        """Los prospectos que piden seguimiento hoy (sin calcular puntajes: es lo que consulta el menú seguido)."""
+        rows = [dict(r) for r in self.conn.execute("SELECT id, name FROM leads")]
+        return [{"id": r["id"], "name": r["name"], "status": r["status"], "priority": r["priority"],
+                 "follow_up": r["follow_up"]}
+                for r in self._attach_status(rows) if r["follow_up"]]
 
     def update_prospect(self, lead_id: str, status: Optional[str] = None, note: Optional[str] = None) -> bool:
         """Cambia el estado de un prospecto (cada cambio queda en el historial) y, si viene, suma una nota.
@@ -293,6 +353,8 @@ class LeadDatabase:
             return False
         if note and note.strip():
             self.add_note(lead_id, note)
+        if status is None:  # sin estado nuevo no se toca la columna (ni desde cuándo está en ella)
+            return True
         current = self.conn.execute("SELECT status FROM prospect_status WHERE id = ?", (lead_id,)).fetchone()
         old_status = current["status"] if current else PROSPECT_STATUSES[0]
         new_status = status or old_status
@@ -583,8 +645,11 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
     """Escribe los leads como 'xlsx' o 'csv' en una ruta o en un buffer binario."""
     import pandas as pd
 
-    extra = [c for c in ("distance_km", "status", "note", "note_at") if rows and c in rows[0]]
+    extra = [c for c in ("distance_km", "status", "priority", "tags", "next_contact", "note", "note_at")
+             if rows and c in rows[0]]
     df = pd.DataFrame(rows, columns=[c for c in COLUMNS if c != "maps_profile"] + extra)
+    if "tags" in df.columns:
+        df["tags"] = [", ".join(r.get("tags") or []) for r in rows]
     if rows and any(r.get("prospect_score") for r in rows):
         scores = [r.get("prospect_score") or {} for r in rows]
         df.insert(df.columns.get_loc("lead_score") + 1, "prioridad", [s.get("priority") for s in scores])

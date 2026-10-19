@@ -61,8 +61,10 @@ button, input, select { font: inherit; color: inherit; }
 /* ------------------------------------------------------------------ estructura */
 
 .app { display: grid; grid-template-columns: 236px 1fr; height: 100%; }
+.app.collapsed { grid-template-columns: 64px 1fr; }
 
 .sidebar {
+  position: relative;
   background: #0c1426;
   border-right: 1px solid var(--border);
   display: flex;
@@ -91,6 +93,31 @@ button, input, select { font: inherit; color: inherit; }
 .nav-item.disabled { cursor: default; opacity: 0.55; }
 .nav-item.disabled:hover { background: none; color: var(--muted); }
 .nav-soon { font-size: 11px; color: var(--faint); border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; }
+
+/* menú colapsable */
+.sidebar-toggle {
+  position: absolute; top: 30px; right: -12px; z-index: 5; width: 24px; height: 24px; border-radius: 50%;
+  border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--muted); cursor: pointer;
+  display: grid; place-items: center; padding: 0;
+}
+.sidebar-toggle:hover { color: var(--text); border-color: var(--teal); }
+.sidebar-toggle svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.nav-item { position: relative; }
+.nav-label { flex: 1; }
+.nav-badge {
+  min-width: 20px; height: 20px; border-radius: 999px; padding: 0 6px; display: inline-grid; place-items: center;
+  background: var(--orange); color: #1a0d02; font-size: 11px; font-weight: 700;
+}
+.app.collapsed .sidebar { padding: 20px 10px; }
+.app.collapsed .brand { padding: 0; justify-content: center; }
+.app.collapsed .brand-badge { width: 40px; height: 40px; }
+.app.collapsed .brand-badge img { width: 32px; height: 32px; }
+.app.collapsed .brand-name,
+.app.collapsed .nav-label,
+.app.collapsed .status-text { display: none; }
+.app.collapsed .nav-item { justify-content: center; padding: 10px 0; }
+.app.collapsed .nav-badge { position: absolute; top: 2px; right: 2px; min-width: 16px; height: 16px; font-size: 10px; padding: 0 4px; }
+.app.collapsed .sidebar-footer { align-items: center; padding: 0; }
 
 .sidebar-footer { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding: 0 6px; font-size: 12px; color: var(--muted); }
 .status-line { display: flex; align-items: center; gap: 7px; }
@@ -175,6 +202,11 @@ button.chip.selected { border-color: currentColor; }
 }
 .toast.warning { background: #2a2414; border-color: rgba(245, 192, 74, 0.5); color: #ffe2a3; }
 .toast strong { color: var(--text); }
+.toast.followup { background: #2a1d10; border-color: rgba(255, 122, 26, 0.5); color: #ffd3b0; }
+.toast.followup a { color: var(--orange); }
+.toast-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.toasts { position: fixed; right: 20px; bottom: 20px; z-index: 60; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; }
+.toasts .toast { position: static; }
 .toast a { color: var(--yellow); }
 
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
@@ -408,6 +440,25 @@ details[open] > summary { margin-bottom: 10px; }
 .kanban-count { background: var(--surface-3); color: var(--muted); border-radius: 999px; padding: 0 8px; font-size: 12px; font-family: var(--font); }
 .kanban-cards { display: flex; flex-direction: column; gap: 8px; padding: 0 10px 10px; flex: 1; }
 .kanban-card-wrap { position: relative; }
+.kanban-card-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.tag { font-size: 11px; color: var(--blue); background: var(--blue-soft); border-radius: 4px; padding: 0 6px; }
+.follow-chip { align-self: flex-start; }
+.followup-banner { margin-bottom: 14px; }
+.followup-box { display: flex; flex-direction: column; gap: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
+.seg-sign { font-size: 11px; color: var(--muted); }
+.seg-sign.red { color: var(--red); }
+.seg-sign.yellow { color: var(--yellow); }
+.link-btn { background: none; border: 0; padding: 0; color: var(--teal); cursor: pointer; text-decoration: underline; font: inherit; }
+
+/* mensaje sugerido */
+.modal-overlay { z-index: 40; }
+.modal {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 41;
+  width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.modal-header { padding: 16px 18px; border-bottom: 1px solid var(--border); display: flex; gap: 12px; align-items: flex-start; }
+.modal-body { padding: 14px 18px 18px; display: flex; flex-direction: column; gap: 12px; }
 .kanban-card-x {
   position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; border-radius: 6px; border: 0; background: transparent;
   color: var(--faint); font-size: 12px; line-height: 1; cursor: pointer; opacity: 0.55;

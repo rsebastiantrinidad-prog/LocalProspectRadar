@@ -26,6 +26,7 @@ from gmaps_scraper.api.schemas import (
     NoteIn,
     NoteOut,
     ProspectEventOut,
+    FollowUpsOut,
     ProspectUpdateIn,
     RemovedOut,
     SavedOut,
@@ -153,7 +154,7 @@ def create_app(
             except asyncio.CancelledError:
                 log.info("Cierre interrumpido: el análisis ya recibió el aviso de detenerse")
 
-    app = FastAPI(title="Local Prospect Radar", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Local Prospect Radar", version="1.1.0", lifespan=lifespan)
     app.state.runner = runner
     app.state.deep_runner = deep_runner
     app.state.open_db = open_db
@@ -425,7 +426,22 @@ def create_app(
                 raise HTTPException(404, "Ese negocio no está en Mis prospectos")
             if "instagram" in body.model_fields_set:  # cambia el puntaje de propensión
                 db.set_instagram(lead_id, body.instagram)
+            meta = {k: getattr(body, k) for k in ("priority", "tags", "next_contact") if k in body.model_fields_set}
+            if meta:
+                try:
+                    db.set_meta(lead_id, **meta)
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
             return db.get_prospect(lead_id)
+
+    @app.get("/api/prospects/follow-ups", response_model=FollowUpsOut, tags=["prospectos"])
+    def prospect_follow_ups() -> dict:
+        """Prospectos que piden seguimiento hoy: llegó la fecha de volver a contactarlos, o pasaron más de 48 h
+        sin novedades. Lo consulta el menú cada tanto para mostrar el aviso."""
+        with open_db() as db:
+            items = db.follow_ups()
+        due = sum(1 for i in items if i["follow_up"]["kind"] == "due")
+        return {"count": len(items), "due": due, "stale": len(items) - due, "items": items}
 
     @app.get("/api/prospects/{lead_id}/notes", response_model=list[NoteOut], tags=["prospectos"])
     def prospect_notes(lead_id: str) -> list[dict]:
@@ -481,6 +497,16 @@ def create_app(
         with open_db() as db:
             rows = db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category)
         return _download(leads_to_bytes(rows, format), format, "prospectos")
+
+    # va después de /export y /follow-ups: si no, "export" se tomaría como un id
+    @app.get("/api/prospects/{lead_id}", response_model=LeadOut, tags=["prospectos"])
+    def get_prospect(lead_id: str) -> dict:
+        """Un prospecto con todo lo de la tarjeta (estado, última nota, prioridad, tags, aviso de seguimiento)."""
+        with open_db() as db:
+            prospect = db.get_prospect(lead_id)
+        if prospect is None:
+            raise HTTPException(404, "Ese negocio no está en Mis prospectos")
+        return prospect
 
     # ------------------------------------------------------------------ logs
 

@@ -210,6 +210,30 @@ class ProspectScoreOut(BaseModel):
     propensity_reasons: list[ScoreReasonOut] = []
 
 
+class FollowUpOut(BaseModel):
+    """Aviso de seguimiento: `due` = llegó la fecha de volver a contactar; `stale` = más de 48 h sin novedades."""
+    kind: Literal["due", "stale"]
+    date: Optional[str] = Field(None, description="due: el día agendado (AAAA-MM-DD).")
+    days_late: Optional[int] = Field(None, description="due: días desde la fecha agendada (0 = hoy).")
+    since: Optional[str] = Field(None, description="stale: la última novedad (nota o cambio de columna).")
+    hours: Optional[int] = Field(None, description="stale: horas desde la última novedad.")
+
+
+class FollowUpItemOut(BaseModel):
+    id: str
+    name: str
+    status: str
+    priority: Optional[str] = None
+    follow_up: FollowUpOut
+
+
+class FollowUpsOut(BaseModel):
+    count: int
+    due: int
+    stale: int
+    items: list[FollowUpItemOut]
+
+
 class LeadOut(BaseModel):
     id: str
     name: str
@@ -239,6 +263,10 @@ class LeadOut(BaseModel):
     note: Optional[str] = Field(None, description="La última nota.")
     note_at: Optional[str] = Field(None, description="Cuándo se escribió (o editó) la última nota.")
     notes_count: Optional[int] = None
+    priority: Optional[Literal["alta", "media", "baja"]] = Field(None, description="Solo en Mis prospectos: asignada a mano.")
+    tags: Optional[list[str]] = Field(None, description="Solo en Mis prospectos.")
+    next_contact: Optional[str] = Field(None, description="Solo en Mis prospectos: cuándo volver a contactarlo (AAAA-MM-DD).")
+    follow_up: Optional[FollowUpOut] = Field(None, description="Solo en Mis prospectos: si pide seguimiento hoy.")
 
 
 ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rechazado", "freezado"]
@@ -249,6 +277,10 @@ class ProspectUpdateIn(BaseModel):
     note: Optional[str] = Field(None, max_length=4000, description="Si viene con texto, se suma al historial de notas.")
     instagram: Optional[Literal["activo", "poco_activo", "no_tiene", ""]] = Field(
         None, description="Lo que se vio en su Instagram. Vacío = sin revisar; sin el campo, no cambia.")
+    priority: Optional[Literal["alta", "media", "baja", ""]] = Field(None, description="Vacío = sin prioridad; sin el campo, no cambia.")
+    tags: Optional[list[str]] = Field(None, max_length=8, description="Reemplaza los tags. Sin el campo, no cambian.")
+    next_contact: Optional[str] = Field(
+        None, pattern=r"^(\d{4}-\d{2}-\d{2})?$", description="Cuándo volver a contactarlo (AAAA-MM-DD). Vacío = sin fecha.")
 
 
 class NoteIn(BaseModel):

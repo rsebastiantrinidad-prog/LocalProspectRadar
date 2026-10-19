@@ -196,6 +196,83 @@ describe("Mis prospectos", () => {
     expect(screen.getByRole("button", { name: "Abrir Veterinaria Sol" })).toBeInTheDocument();
   });
 
+  it("seguimiento: prioridad, tags y fecha de volver a contactar; aviso y filtro de los que piden seguimiento", async () => {
+    const user = userEvent.setup();
+    const due = prospect("c", "Óptica Centro", { follow_up: { kind: "due", date: "2026-10-19", days_late: 0 }, tags: [] });
+    const high = prospect("d", "Kiosco Norte", { priority: "alta", tags: ["web", "turnos"], prospect_score: null });
+    const plain = prospect("e", "Bazar Sur", { tags: [] });
+    const calls = mockApi({
+      ...base,
+      "GET /api/prospects": () => ({ json: [plain, due, high] }),
+      "GET /api/prospects/follow-ups": () => ({ json: { count: 1, due: 1, stale: 0, items: [
+        { id: "c", name: "Óptica Centro", status: "pendiente", priority: null, follow_up: due.follow_up } ] } }),
+      "GET /api/prospects/c/notes": () => ({ json: [] }),
+      "GET /api/prospects/c/events": () => ({ json: [] }),
+      "PATCH /api/prospects/c": (body) => ({ json: { ...due, ...(body as object) } }),
+      "POST /api/prospects/c/notes": (body) => ({ status: 201, json: { id: 9, text: (body as { text: string }).text, created_at: new Date().toISOString(), updated_at: null } }),
+      "GET /api/prospects/c": () => ({ json: { ...due, follow_up: null, note: "Le mandé el mensaje de presentación.", notes_count: 1 } }),
+    });
+    render(<App />);
+
+    // la tarjeta muestra prioridad, tags y el aviso; dentro de la columna, primero la prioridad alta y después el aviso
+    const column = await screen.findByRole("region", { name: "Pendiente" });
+    const names = () => within(column).getAllByRole("button", { name: /^Abrir / }).map((b) => b.getAttribute("aria-label"));
+    expect(names()).toEqual(["Abrir Kiosco Norte", "Abrir Óptica Centro", "Abrir Bazar Sur"]);
+    const kiosco = within(column).getByRole("button", { name: "Abrir Kiosco Norte" });
+    expect(within(kiosco).getByText("▲ Alta")).toBeInTheDocument();
+    expect(within(kiosco).getByText("turnos")).toBeInTheDocument();
+    expect(within(within(column).getByRole("button", { name: "Abrir Óptica Centro" })).getByText("Volver a contactar hoy")).toBeInTheDocument();
+
+    // el menú cuenta los que piden seguimiento
+    expect(await screen.findByLabelText("1 prospecto pide seguimiento")).toBeInTheDocument();
+
+    // aviso arriba del tablero, con atajo para ver solo esos
+    expect(screen.getByText(/1 prospecto pide seguimiento/, { selector: "strong" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Ver solo esos" }));
+    expect(names()).toEqual(["Abrir Óptica Centro"]);
+    await user.click(screen.getByRole("button", { name: "Ver todos" }));
+
+    // filtros por prioridad y por tag
+    await user.selectOptions(screen.getByLabelText("Prioridad"), "alta");
+    expect(names()).toEqual(["Abrir Kiosco Norte"]);
+    await user.selectOptions(screen.getByLabelText("Prioridad"), "");
+    await user.selectOptions(screen.getByLabelText("Tag"), "web");
+    expect(names()).toEqual(["Abrir Kiosco Norte"]);
+    await user.selectOptions(screen.getByLabelText("Tag"), "");
+
+    // en la ficha: prioridad, fecha y tags (con sugerencias de los ya usados)
+    await user.click(within(column).getByRole("button", { name: "Abrir Óptica Centro" }));
+    const drawer = await screen.findByRole("dialog", { name: "Prospecto: Óptica Centro" });
+    const followUp = within(drawer).getByRole("region", { name: "Seguimiento" });
+    await user.click(within(followUp).getByRole("button", { name: /Media/ }));
+    expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ priority: "media" });
+    await waitFor(() => expect(within(followUp).getByRole("button", { name: /Media/ })).toHaveAttribute("aria-pressed", "true"));
+
+    await user.click(within(followUp).getByRole("button", { name: "En una semana" }));
+    const week = new Date(); week.setDate(week.getDate() + 7);
+    const iso = `${week.getFullYear()}-${String(week.getMonth() + 1).padStart(2, "0")}-${String(week.getDate()).padStart(2, "0")}`;
+    expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ next_contact: iso });
+
+    await user.click(within(followUp).getByRole("button", { name: "+ turnos" }));
+    expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ tags: ["turnos"] });
+    await user.type(within(followUp).getByLabelText("Agregar tag"), "Volver en marzo{Enter}");
+    expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ tags: ["turnos", "Volver en marzo"] });
+
+    // mensaje sugerido desde la ficha: anotarlo en el historial refresca el aviso (ya no pide seguimiento)
+    await user.click(within(drawer).getByRole("button", { name: "Mensaje sugerido" }));
+    const message = screen.getByRole("dialog", { name: "Mensaje sugerido para Óptica Centro" });
+    await user.click(within(message).getByRole("button", { name: "Anotar que se lo mandé" }));
+    expect(calls.find((c) => c.method === "POST" && c.path === "/api/prospects/c/notes")?.body).toEqual({ text: "Le mandé el mensaje de presentación." });
+    expect(await within(message).findByText("Quedó anotado en el historial del prospecto.")).toBeInTheDocument();
+    await waitFor(() => expect(calls.some((c) => c.method === "GET" && c.path === "/api/prospects/c")).toBe(true));
+    await waitFor(() => expect(within(followUp).queryByText("Volver a contactar hoy")).not.toBeInTheDocument());
+
+    // Escape cierra solo el mensaje; la ficha sigue abierta
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: /Mensaje sugerido/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Prospecto: Óptica Centro" })).toBeInTheDocument();
+  });
+
   it("sin prospectos, explica cómo conseguirlos", async () => {
     mockApi({ ...base, "GET /api/prospects": () => ({ json: [] }) });
     render(<App />);

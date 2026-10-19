@@ -74,6 +74,24 @@ export interface ProspectScore {
   propensity_reasons: ScoreReason[];
 }
 
+// Seguimiento de Mis prospectos (v1.1): prioridad y tags a mano, fecha de volver a contactar y avisos.
+export type Priority = "alta" | "media" | "baja";
+
+export interface FollowUp {
+  kind: "due" | "stale";           // due = llegó la fecha agendada; stale = más de 48 h sin novedades
+  date?: string | null;            // due: el día agendado
+  days_late?: number | null;       // due: 0 = hoy
+  since?: string | null;           // stale: la última novedad
+  hours?: number | null;           // stale: horas desde la última novedad
+}
+
+export interface FollowUps {
+  count: number;
+  due: number;
+  stale: number;
+  items: { id: string; name: string; status: ProspectStatus; priority: Priority | null; follow_up: FollowUp }[];
+}
+
 export interface Lead {
   id: string;
   name: string;
@@ -101,6 +119,10 @@ export interface Lead {
   note_at?: string | null;         // cuándo se escribió (o editó) la última nota
   notes_count?: number;
   status_updated_at?: string | null;
+  priority?: Priority | null;
+  tags?: string[] | null;
+  next_contact?: string | null;    // AAAA-MM-DD
+  follow_up?: FollowUp | null;
 }
 
 export type ProspectStatus = "pendiente" | "contactado" | "propuesta" | "cerrado" | "rechazado" | "freezado";
@@ -461,8 +483,12 @@ export const api = {
   addNote: (id: string, text: string) => request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes`, post({ text })),
   editNote: (id: string, noteId: number, text: string) =>
     request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes/${noteId}`, { method: "PATCH", body: JSON.stringify({ text }) }),
-  updateProspect: (id: string, body: { status?: ProspectStatus; note?: string; instagram?: InstagramState | "" }) =>
-    request<Lead>(`/api/prospects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  updateProspect: (id: string, body: {
+    status?: ProspectStatus; note?: string; instagram?: InstagramState | "";
+    priority?: Priority | ""; tags?: string[]; next_contact?: string;
+  }) => request<Lead>(`/api/prospects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  prospect: (id: string) => request<Lead>(`/api/prospects/${encodeURIComponent(id)}`),
+  followUps: () => request<FollowUps>("/api/prospects/follow-ups"),
   prospectEvents: (id: string) => request<ProspectEvent[]>(`/api/prospects/${encodeURIComponent(id)}/events`),
   removeProspects: (ids: string[]) => request<{ removed: number }>("/api/prospects/remove", post({ ids })),
   prospectsExportUrl: (format: "xlsx" | "csv") => `/api/prospects/export?format=${format}`,

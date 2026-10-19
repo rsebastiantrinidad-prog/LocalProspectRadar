@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
 
-import { api, type Lead, type ProspectStatus, type Quadrant } from "../api";
+import { api, type Lead, type Priority, type ProspectStatus, type Quadrant } from "../api";
 import type { Go } from "../App";
 import { Alert, Spinner } from "../components/ui";
-import { num, pct } from "../format";
+import { num, pct, plural } from "../format";
 import { WEB } from "../search/web";
+import { addDays, allTags, dayText, FollowUpBadge, notifyFollowUps, PRIORITIES, PRIORITY_ORDER, PriorityChip, priorityRank } from "./followup";
 import { ProspectDrawer } from "./ProspectDrawer";
 import { removeWarning } from "./remove";
 import { QUADRANT_ORDER, QUADRANTS, QuadrantChip } from "./score";
@@ -25,10 +26,17 @@ function Card({ lead, onOpen, onRemove, onDragStart }: {
       <span className="kanban-card-title">{lead.name}</span>
       <span className="small faint">{lead.detected_category ?? lead.query_category}</span>
       <span className="row wrap" style={{ gap: 6 }}>
+        <PriorityChip priority={lead.priority} />
         <QuadrantChip score={lead.prospect_score} withPriority />
         <span className={`chip ${WEB[lead.website_type].chip}`}>{WEB[lead.website_type].label}</span>
         {rep?.total ? <span className={`chip${(rep.negative_ratio ?? 0) >= 0.15 ? " orange" : ""}`}>{pct(rep.negative_ratio)} quejas</span> : null}
       </span>
+      {lead.follow_up ? <FollowUpBadge followUp={lead.follow_up} /> : lead.next_contact && lead.next_contact > addDays(0) ? (
+        <span className="small faint">Volver a contactar {dayText(lead.next_contact)}</span>
+      ) : null}
+      {(lead.tags?.length ?? 0) > 0 && (
+        <span className="kanban-card-tags">{lead.tags!.map((t) => <span key={t} className="tag">{t}</span>)}</span>
+      )}
       {(lead.phone || since) && (
         <span className="kanban-card-foot small muted">
           <span>{lead.phone ?? ""}</span>
@@ -48,12 +56,16 @@ function Card({ lead, onOpen, onRemove, onDragStart }: {
   );
 }
 
-export function ProspectsPage({ go }: { go: Go }) {
+export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollowUps?: boolean }) {
   const [leads, setLeads] = useState<Lead[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [category, setCategory] = useState("");
   const [quadrant, setQuadrant] = useState<Quadrant | null>(null);
+  const [priority, setPriority] = useState<Priority | "none" | "">("");
+  const [tag, setTag] = useState("");
+  const [followUps, setFollowUps] = useState(onlyFollowUps);
+  useEffect(() => setFollowUps(onlyFollowUps), [onlyFollowUps]); // desde el aviso del menú
   const [openId, setOpenId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<ProspectStatus | null>(null);
 
@@ -66,10 +78,20 @@ export function ProspectsPage({ go }: { go: Go }) {
     const q = text.trim().toLowerCase();
     return (leads ?? []).filter((l) => (!category || l.query_category === category)
       && (!quadrant || l.prospect_score?.quadrant === quadrant)
-      && (!q || `${l.name} ${l.phone ?? ""} ${l.note ?? ""} ${l.address ?? ""}`.toLowerCase().includes(q)))
-      // en cada columna, primero los de más prioridad
-      .sort((a, b) => (b.prospect_score?.priority ?? -1) - (a.prospect_score?.priority ?? -1));
-  }, [leads, text, category, quadrant]);
+      && (!priority || (priority === "none" ? !l.priority : l.priority === priority))
+      && (!tag || (l.tags ?? []).includes(tag))
+      && (!followUps || !!l.follow_up)
+      && (!q || `${l.name} ${l.phone ?? ""} ${l.note ?? ""} ${l.address ?? ""} ${(l.tags ?? []).join(" ")}`.toLowerCase().includes(q)))
+      // en cada columna: primero tu prioridad (alta, media, baja), después los que piden seguimiento y al final el puntaje
+      .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority)
+        || Number(!!b.follow_up) - Number(!!a.follow_up)
+        || (b.prospect_score?.priority ?? -1) - (a.prospect_score?.priority ?? -1));
+  }, [leads, text, category, quadrant, priority, tag, followUps]);
+  const tags = useMemo(() => allTags(leads ?? []), [leads]);
+  const pending = useMemo(() => {
+    const items = (leads ?? []).filter((l) => l.follow_up);
+    return { total: items.length, due: items.filter((l) => l.follow_up!.kind === "due").length };
+  }, [leads]);
   const quadrantCounts = useMemo(() => {
     const c: Partial<Record<Quadrant, number>> = {};
     for (const l of leads ?? []) if (l.prospect_score?.quadrant) c[l.prospect_score.quadrant] = (c[l.prospect_score.quadrant] ?? 0) + 1;
@@ -86,6 +108,7 @@ export function ProspectsPage({ go }: { go: Go }) {
     try {
       replace(await api.updateProspect(id, { status }));
       setError(null);
+      notifyFollowUps();
     } catch (e) {
       replace(before);
       setError(`No se pudo mover "${before.name}": ${errorText(e)}`);
@@ -101,6 +124,7 @@ export function ProspectsPage({ go }: { go: Go }) {
       setLeads((prev) => prev?.filter((l) => l.id !== lead.id) ?? prev);
       setOpenId((id) => (id === lead.id ? null : id));
       setError(null);
+      notifyFollowUps();
     } catch (e) {
       setError(`No se pudo quitar "${lead.name}": ${errorText(e)}`);
     }
@@ -129,6 +153,18 @@ export function ProspectsPage({ go }: { go: Go }) {
       </div>
 
       {error && <div style={{ marginBottom: 14 }}><Alert kind="error">{error}</Alert></div>}
+      {pending.total > 0 && (
+        <div className="followup-banner" role="status">
+          <Alert kind="warning">
+            <strong>{plural(pending.total, "prospecto pide", "prospectos piden")} seguimiento</strong>
+            {": "}
+            {[pending.due ? `${pending.due} para volver a contactar` : "", pending.total - pending.due ? `${pending.total - pending.due} sin novedades hace más de 48 h` : ""]
+              .filter(Boolean).join(" y ")}.
+            {" "}
+            <button className="link-btn" onClick={() => setFollowUps(!followUps)}>{followUps ? "Ver todos" : "Ver solo esos"}</button>
+          </Alert>
+        </div>
+      )}
 
       {leads == null ? <Spinner label="Cargando prospectos…" /> : leads.length === 0 ? (
         <div className="card empty">
@@ -144,6 +180,17 @@ export function ProspectsPage({ go }: { go: Go }) {
               <select className="select" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Rubro">
                 <option value="">Todos los rubros</option>
                 {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            )}
+            <select className="select" value={priority} onChange={(e) => setPriority(e.target.value as Priority | "none" | "")} aria-label="Prioridad">
+              <option value="">Todas las prioridades</option>
+              {PRIORITY_ORDER.map((p) => <option key={p} value={p}>Prioridad {PRIORITIES[p].label.toLowerCase()}</option>)}
+              <option value="none">Sin prioridad</option>
+            </select>
+            {tags.length > 0 && (
+              <select className="select" value={tag} onChange={(e) => setTag(e.target.value)} aria-label="Tag">
+                <option value="">Todos los tags</option>
+                {tags.map((t) => <option key={t} value={t}>{t}</option>)}
               </select>
             )}
             {QUADRANT_ORDER.filter((k) => quadrantCounts[k]).map((k) => (
@@ -183,7 +230,7 @@ export function ProspectsPage({ go }: { go: Go }) {
       )}
 
       {open && (
-        <ProspectDrawer lead={open} onClose={() => setOpenId(null)} onMove={move} onSaved={replace}
+        <ProspectDrawer lead={open} onClose={() => setOpenId(null)} onMove={move} onSaved={replace} tagSuggestions={tags}
           onRemoved={(id) => { setLeads((prev) => prev?.filter((l) => l.id !== id) ?? prev); setOpenId(null); }} />
       )}
     </div>

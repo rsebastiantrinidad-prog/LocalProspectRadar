@@ -4,6 +4,7 @@ import { api, type Lead, type Quadrant, type WebsiteType } from "../api";
 import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Card } from "../components/ui";
 import { num, pct, plural } from "../format";
+import { MessageDialog } from "../prospects/MessageDialog";
 import { confidenceText, QUADRANT_ORDER, QUADRANTS, QuadrantChip, scoreTitle } from "../prospects/score";
 import { WEB, WEB_ORDER } from "./web";
 
@@ -40,6 +41,7 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [messageFor, setMessageFor] = useState<Lead | null>(null);
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -190,7 +192,12 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
                     <td className={`right num${(l.prospect_score?.propensity_confidence ?? 0) < 0.55 ? " faint" : ""}`}
                       title={l.prospect_score ? confidenceText(l.prospect_score.propensity_confidence) : undefined}>{l.prospect_score?.propensity ?? "—"}</td>
                     <td className="right num nowrap">{l.distance_km != null ? `${l.distance_km.toLocaleString("es-AR", { maximumFractionDigits: 1 })} km` : "—"}</td>
-                    <td>{l.maps_url && <a href={l.maps_url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Maps</a>}</td>
+                    <td className="nowrap">
+                      <button className="btn btn-ghost btn-sm" title="Mensaje de presentación con sus datos"
+                        aria-label={`Mensaje sugerido para ${l.name}`}
+                        onClick={(e) => { e.stopPropagation(); setMessageFor(l); }}>Mensaje</button>
+                      {l.maps_url && <a href={l.maps_url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Maps</a>}
+                    </td>
                   </tr>
                 );
               })}
@@ -198,6 +205,7 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
           </table>
         </div>
       )}
+      {messageFor && <MessageDialog lead={messageFor} onClose={() => setMessageFor(null)} />}
     </Card>
   );
 }

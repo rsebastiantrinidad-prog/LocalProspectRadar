@@ -124,3 +124,41 @@ def test_instagram_check_changes_propensity_and_can_be_cleared(make_client):
     assert noted["instagram"] == "activo", "sin el campo, no cambia"
     assert client.patch(f"/api/prospects/{lead}", json={"instagram": ""}).json()["instagram"] is None
     assert client.patch(f"/api/prospects/{lead}", json={"instagram": "muchisimo"}).status_code == 422
+
+
+def test_priority_tags_and_next_contact_from_the_board(make_client):
+    client, _, ids = saved_prospects(make_client)
+    lead = ids[0]
+    p = client.patch(f"/api/prospects/{lead}", json={"priority": "alta", "tags": ["web", "Web", "turnos"],
+                                                     "next_contact": "2026-10-23"}).json()
+    assert (p["priority"], p["tags"], p["next_contact"]) == ("alta", ["web", "turnos"], "2026-10-23")
+    p = client.patch(f"/api/prospects/{lead}", json={"status": "contactado"}).json()
+    assert p["priority"] == "alta" and p["tags"] == ["web", "turnos"], "sin los campos, no cambian"
+    p = client.patch(f"/api/prospects/{lead}", json={"priority": "", "next_contact": ""}).json()
+    assert p["priority"] is None and p["next_contact"] is None and p["tags"] == ["web", "turnos"]
+    assert client.patch(f"/api/prospects/{lead}", json={"priority": "urgente"}).status_code == 422
+    assert client.patch(f"/api/prospects/{lead}", json={"next_contact": "23/10/2026"}).status_code == 422
+    assert client.patch(f"/api/prospects/{lead}", json={"next_contact": "2026-13-45"}).status_code == 422
+    assert client.patch(f"/api/prospects/{lead}", json={"tags": [f"t{i}" for i in range(9)]}).status_code == 422
+
+
+def test_follow_ups_endpoint_counts_what_is_due_today(make_client):
+    from datetime import date
+
+    client, _, ids = saved_prospects(make_client)
+    assert client.get("/api/prospects/follow-ups").json() == {"count": 0, "due": 0, "stale": 0, "items": []}
+    client.patch(f"/api/prospects/{ids[0]}", json={"next_contact": date.today().isoformat(), "priority": "alta"})
+    body = client.get("/api/prospects/follow-ups").json()
+    assert body["count"] == 1 and body["due"] == 1 and body["stale"] == 0
+    item = body["items"][0]
+    assert item["id"] == ids[0] and item["priority"] == "alta" and item["follow_up"]["kind"] == "due"
+    board = {p["id"]: p for p in client.get("/api/prospects").json()}
+    assert board[ids[0]]["follow_up"]["kind"] == "due" and board[ids[1]]["follow_up"] is None
+
+
+def test_get_one_prospect_does_not_shadow_export_or_follow_ups(make_client):
+    client, _, ids = saved_prospects(make_client)
+    assert client.get(f"/api/prospects/{ids[0]}").json()["id"] == ids[0]
+    assert client.get("/api/prospects/no-existe").status_code == 404
+    assert client.get("/api/prospects/export").status_code == 200
+    assert client.get("/api/prospects/follow-ups").json()["count"] == 0

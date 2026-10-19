@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 
-import { api, type InstagramState, type Lead, type ProspectEvent, type ProspectNote, type ProspectStatus } from "../api";
+import { api, type InstagramState, type Lead, type Priority, type ProspectEvent, type ProspectNote, type ProspectStatus } from "../api";
 import { Alert, Spinner } from "../components/ui";
 import { dateTime, num, pct } from "../format";
 import { WEB } from "../search/web";
+import { addDays, dayText, FollowUpBadge, notifyFollowUps, PRIORITIES, PRIORITY_ORDER, TagsInput } from "./followup";
+import { MessageDialog } from "./MessageDialog";
 import { removeWarning } from "./remove";
 import { ScoreSection } from "./score";
 import { daysSince, STATUS_BY_KEY, STATUSES } from "./statuses";
@@ -51,19 +53,74 @@ function NoteItem({ note, onSave }: { note: ProspectNote; onSave: (text: string)
   );
 }
 
-// Ficha de un prospecto: contacto, estado, notas (con fecha, editables) e historial.
-export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
+// Prioridad, cuándo volver a contactarlo y tags: lo que se asigna a mano para organizar el seguimiento.
+function FollowUpSection({ lead, tagSuggestions, onChange, saving }: {
+  lead: Lead;
+  tagSuggestions: string[];
+  onChange: (body: { priority?: Priority | ""; tags?: string[]; next_contact?: string }) => void;
+  saving: boolean;
+}) {
+  const quick = [{ label: "Mañana", days: 1 }, { label: "En 3 días", days: 3 }, { label: "En una semana", days: 7 }];
+  return (
+    <section className="followup-box" aria-label="Seguimiento">
+      {lead.follow_up && <FollowUpBadge followUp={lead.follow_up} />}
+      <div className="field">
+        <span className="label" id="p-priority-label">Prioridad</span>
+        <div className="segmented" role="group" aria-labelledby="p-priority-label">
+          {PRIORITY_ORDER.map((p) => (
+            <button key={p} type="button" className={lead.priority === p ? "on" : ""}
+              aria-pressed={lead.priority === p} disabled={saving} title={lead.priority === p ? "Tocá de nuevo para quitarla" : undefined}
+              onClick={() => onChange({ priority: lead.priority === p ? "" : p })}>
+              <span className={`seg-sign ${PRIORITIES[p].chip}`}>{PRIORITIES[p].sign}</span> {PRIORITIES[p].label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="field">
+        <label htmlFor="p-next">Volver a contactar</label>
+        <div className="row wrap" style={{ gap: 6 }}>
+          <input id="p-next" className="input" type="date" value={lead.next_contact ?? ""} disabled={saving}
+            onChange={(e) => onChange({ next_contact: e.target.value })} style={{ width: 160 }} />
+          {quick.map((q) => (
+            <button key={q.days} type="button" className="btn btn-ghost btn-sm" disabled={saving}
+              onClick={() => onChange({ next_contact: addDays(q.days) })}>{q.label}</button>
+          ))}
+          {lead.next_contact && (
+            <button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={() => onChange({ next_contact: "" })}>Quitar fecha</button>
+          )}
+        </div>
+        <span className="hint">
+          {!lead.next_contact
+            ? "Sin fecha, avisa cuando pasan más de 48 h sin una nota."
+            : lead.next_contact > addDays(0)
+              ? `Te avisa ${dayText(lead.next_contact)}; hasta entonces no se marca "sin novedades".`
+              : `Agendado para ${dayText(lead.next_contact)}. Anotá cómo te fue o elegí otra fecha.`}
+        </span>
+      </div>
+      <div className="field">
+        <label htmlFor="p-tags">Tags</label>
+        <TagsInput value={lead.tags ?? []} suggestions={tagSuggestions} disabled={saving} onChange={(tags) => onChange({ tags })} />
+      </div>
+    </section>
+  );
+}
+
+// Ficha de un prospecto: contacto, estado, seguimiento, notas (con fecha, editables) e historial.
+export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagSuggestions = [] }: {
   lead: Lead;
   onClose: () => void;
   onMove: (id: string, status: ProspectStatus) => Promise<void>;
   onSaved: (lead: Lead) => void;
   onRemoved: (id: string) => void;
+  tagSuggestions?: string[];
 }) {
   const [draft, setDraft] = useState("");
   const [notes, setNotes] = useState<ProspectNote[] | null>(null);
   const [events, setEvents] = useState<ProspectEvent[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [savingSignal, setSavingSignal] = useState(false);
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [messageOpen, setMessageOpen] = useState(false);
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const status = lead.status ?? "pendiente";
 
@@ -83,16 +140,37 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
   }, [lead.id, lead.status]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // con el mensaje sugerido abierto, Escape cierra solo el mensaje
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".modal") && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  // la tarjeta del tablero muestra la última nota y cuándo fue
+  // la tarjeta del tablero muestra la última nota y cuándo fue; después se pide el prospecto de nuevo porque
+  // una nota cambia el aviso de seguimiento
   function publish(list: ProspectNote[]) {
     setNotes(list);
     const last = list[0];
     onSaved({ ...lead, note: last?.text ?? null, note_at: last ? last.updated_at ?? last.created_at : null, notes_count: list.length });
+    api.prospect(lead.id).then(onSaved).catch(() => undefined).finally(notifyFollowUps);
+  }
+
+  async function saveMeta(body: { priority?: Priority | ""; tags?: string[]; next_contact?: string }) {
+    setSavingMeta(true);
+    setMessage(null);
+    try {
+      onSaved(await api.updateProspect(lead.id, body));
+      notifyFollowUps();
+    } catch (e) {
+      setMessage({ kind: "error", text: errorText(e) });
+    } finally {
+      setSavingMeta(false);
+    }
+  }
+
+  async function logMessage(text: string) {
+    const note = await api.addNote(lead.id, text);
+    publish([note, ...(notes ?? [])]);
   }
 
   async function addNote() {
@@ -163,6 +241,7 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
             {lead.phone && <a className="btn btn-secondary btn-sm" href={`tel:${lead.phone.replace(/\s+/g, "")}`}>Llamar · {lead.phone}</a>}
             {lead.maps_url && <a className="btn btn-ghost btn-sm" href={lead.maps_url} target="_blank" rel="noreferrer">Ver en Maps</a>}
             {lead.raw_website && <a className="btn btn-ghost btn-sm" href={lead.raw_website} target="_blank" rel="noreferrer">Abrir su web</a>}
+            <button className="btn btn-ghost btn-sm" onClick={() => setMessageOpen(true)}>Mensaje sugerido</button>
           </div>
 
           <div className="facts">
@@ -182,6 +261,8 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
             </select>
             {lead.status_updated_at && <span className="hint">En esta columna {daysSince(lead.status_updated_at)}.</span>}
           </div>
+
+          <FollowUpSection lead={lead} tagSuggestions={tagSuggestions} onChange={saveMeta} saving={savingMeta} />
 
           <div className="field">
             <label htmlFor="p-note">Nueva nota</label>
@@ -223,6 +304,7 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved }: {
           </div>
         </div>
       </aside>
+      {messageOpen && <MessageDialog lead={lead} onClose={() => setMessageOpen(false)} onLog={logMessage} />}
     </>
   );
 }
