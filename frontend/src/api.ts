@@ -42,13 +42,20 @@ export interface AppConfig {
 
 export type WebsiteType = "none" | "social_media" | "aggregator" | "custom_domain";
 
+export interface SampleReview {
+  stars: number | null;
+  date: string | null;
+  text: string | null;
+  owner_replied: boolean;
+}
+
 export interface Reputation {
   stars: Record<string, number>;
   total: number;
   negative_ratio: number | null;
   positive_ratio: number | null;
   topics: { topic: string; count: number }[];
-  reviews: { stars: number | null; date: string | null; text: string | null; owner_replied: boolean }[];
+  reviews: SampleReview[];
 }
 
 // Nota de un prospecto: queda en su historial con la fecha; si se corrige, también la fecha de edición.

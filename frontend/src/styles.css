@@ -649,3 +649,6 @@ details[open] > summary { margin-bottom: 10px; }
 .th-sort.active .sort-arrow { color: var(--orange); }
 .th-sort:not(.active) .sort-arrow { opacity: 0.45; }
 .th-sort:hover .sort-arrow, .th-sort:focus-visible .sort-arrow { opacity: 1; }
+.praise-box { display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; }
+.quote-option { align-items: flex-start; line-height: 1.4; }
+.quote-option input { margin-top: 3px; }

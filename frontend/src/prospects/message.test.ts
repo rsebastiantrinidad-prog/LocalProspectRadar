@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { Lead } from "../api";
 import { addDays, dayText, followUpText } from "./followup";
-import { displayName, ratingText, rubro, suggestedMessage, whatsappNumber, whatsappUrl } from "./message";
+import { displayName, insights, proposalMessage, ratingText, rubro, shortName, suggestedMessage, whatsappNumber, whatsappUrl } from "./message";
 
 function lead(extra: Partial<Lead> = {}): Lead {
   return {
@@ -12,55 +12,107 @@ function lead(extra: Partial<Lead> = {}): Lead {
   };
 }
 
+function rep(reviews: [number, string][], topics: [string, number][] = []): Lead["reputation"] {
+  return {
+    stars: {}, total: 100, negative_ratio: 0.05, positive_ratio: 0.85,
+    topics: topics.map(([topic, count]) => ({ topic, count })),
+    reviews: reviews.map(([stars, text]) => ({ stars, text, date: "Hace 3 meses", owner_replied: false })),
+  };
+}
+
+const SENDER = { name: "Sebastián", company: "Driven By People", proposalUrl: "https://dbp-fierro.vercel.app/" };
+
 describe("mensaje sugerido", () => {
-  it("usa el nombre, el rubro de Maps y el rating exactos del negocio", () => {
-    const text = suggestedMessage(lead(), { name: "Sebastián", company: "Driven By People" });
-    expect(text).toContain("Soy Sebastián, de Driven By People.");
-    expect(text).toContain("Estuve viendo la ficha de Ferretería Shop en Google Maps (Ferretería, ★ 4,2 con 219 reseñas).");
-    expect(text).toContain("no tienen página web");
+  it("cita una frase real de un cliente que elogia algo concreto, y su rating", () => {
+    const l = lead({
+      name: "Ferretería El Nuevo Hornero", rating: 4.7, reviews_count: 72,
+      reputation: rep([[5, "Fui a buscar un remo. Excelente atención, precio y calidad de productos, sin hablar de la variedad!!! 👌"]]),
+    });
+    const text = suggestedMessage(l, SENDER);
+    expect(text).toContain("Hola, ¿cómo andás? Soy Sebastián, de Driven By People.");
+    expect(text).toContain("hay una que lo dice todo: «Excelente atención, precio y calidad de productos, sin hablar de la variedad!».");
+    expect(text).toContain("Con 4,7 ★ en 72 reseñas, se nota que te recomiendan.");
+    expect(text).toContain("¿Te muestro cómo podría verse tu ferretería con eso resuelto? Es sin costo y te lo paso por acá.");
+    expect(text).not.toContain("http");  // la propuesta va en el segundo mensaje
+    expect(text.length).toBeLessThan(560);
+  });
+
+  it("no cita frases sin elogio ni elogios con chicana", () => {
+    const i = insights(lead({ reputation: rep([
+      [5, "Fui para comprar un toma corriente y me atendió Juan. Realmente excelente, me explicó todo 10/10"],
+      [5, "Tienen de todo, menos simpatía."],
+      [1, "Excelente lugar para perder plata, todo carísimo"],
+    ]) }));
+    expect(i.quotes).toEqual(["Realmente excelente, me explicó todo 10/10"]);
+  });
+
+  it("prefiere la cita que dice más cosas concretas", () => {
+    const i = insights(lead({ reputation: rep([[5, "Muy buena atención."], [5, "Excelente atención, buenos precios, trato amable"]]) }));
+    expect(i.quotes[0]).toBe("Excelente atención, buenos precios, trato amable");
+  });
+
+  it("sin textos usa lo que destacan los temas de Maps, pero no los ambiguos como precios", () => {
+    const l = lead({ rating: 4.4, reviews_count: 205, reputation: rep([], [["precios", 30], ["surtido", 14], ["domingo", 5]]) });
+    expect(insights(l).praises.map((p) => p.key)).toEqual(["surtido"]);
+    expect(suggestedMessage(l, SENDER)).toContain("Estuve viendo Ferretería Shop en Google: 4,4 ★ en 205 reseñas, y lo que más destacan tus clientes es que tienen de todo.");
+    // con mal rating, un tema suelto no es un elogio
+    expect(insights(lead({ rating: 3.6, reputation: rep([], [["surtido", 14]]) })).praises).toEqual([]);
+  });
+
+  it("sin nada para destacar: el rating, con un reconocimiento si es muy bueno", () => {
+    expect(suggestedMessage(lead({ rating: 4.8, reviews_count: 149 }), SENDER)).toContain("4,8 ★ en 149 reseñas, y eso no se consigue fácil.");
+    expect(suggestedMessage(lead({ rating: 4.1, reviews_count: 100 }), SENDER)).toContain("Estuve viendo Ferretería Shop en Google: 4,1 ★ en 100 reseñas.");
+    const none = suggestedMessage(lead({ rating: null, reviews_count: 0 }), SENDER);
+    expect(none).toContain("Encontré Ferretería Shop en Google Maps.");
+    expect(none).not.toContain("★");
+  });
+
+  it("lo que falta, en una línea, según su presencia web", () => {
+    expect(suggestedMessage(lead(), SENDER)).toContain("Lo que no encontré es una página donde quien te busca vea qué tenés y te escriba directo.");
+    expect(suggestedMessage(lead({ website_type: "social_media", raw_website: "https://instagram.com/x" }), SENDER))
+      .toContain("Vi que te movés por Instagram, pero no encontré una página propia");
+    expect(suggestedMessage(lead({ website_type: "aggregator" }), SENDER)).toContain("dependés de una plataforma de terceros");
+    const custom = suggestedMessage(lead({ website_type: "custom_domain", raw_website: "https://x.com.ar" }), SENDER);
+    expect(custom).toContain("¿Te las paso por acá?");
+    const profile = { hours: false, about: true, booking: false, order: false, menu: false };
+    expect(suggestedMessage(lead({ maps_profile: profile }), SENDER)).toContain("Además, en la ficha no figuran los horarios.");
+    expect(suggestedMessage(lead({ maps_profile: { ...profile, hours: true } }), SENDER)).not.toContain("no figuran los horarios");
+  });
+
+  it("se puede elegir otra cita o ninguna", () => {
+    const l = lead({ reputation: rep([[5, "Excelente atención y asesoramiento"]]) });
+    expect(suggestedMessage(l, SENDER, null)).not.toContain("«");
+  });
+
+  it("el segundo mensaje lleva la propuesta y el próximo paso", () => {
+    const text = proposalMessage(lead({ name: "GRADIMAQ SAS - Venta y reparaciones de maquinas" }), SENDER);
+    expect(text).toContain("¡Buenísimo! Te paso la propuesta: https://dbp-fierro.vercel.app/");
+    expect(text).toContain("armo una vista previa con los datos de Gradimaq, sin costo");
+  });
+
+  it("nombres como los diría una persona", () => {
+    expect(shortName("GRADIMAQ SAS - Venta y reparaciones de maquinas de coser, cortar y bordar -")).toBe("Gradimaq");
+    expect(shortName("Mundo Ruedas cordoba sas")).toBe("Mundo Ruedas");
+    expect(shortName("Ferreteria Gran Avenida S.R.L.")).toBe("Ferreteria Gran Avenida");
+    expect(shortName("FERRELEC Ferretería [General Paz]")).toBe("FERRELEC Ferretería");
+    expect(shortName("Ferretería Góngora (Corralon)")).toBe("Ferretería Góngora");
+    expect(shortName("Ferretería ''Centro''")).toBe("Ferretería Centro");
+    expect(shortName("Ferretería- cerrajería La Trejo")).toBe("Cerrajería La Trejo");
+    expect(shortName("faber – FERRETERIA")).toBe("faber");
+    expect(shortName("Pranzo e cafe")).toBe("Pranzo e cafe");
   });
 
   it("formatea el rating y las reseñas como Maps (coma decimal, punto de miles)", () => {
     expect(ratingText(lead({ rating: 4, reviews_count: 1139 }))).toBe("★ 4,0 con 1.139 reseñas");
     expect(ratingText(lead({ rating: 5, reviews_count: 1 }))).toBe("★ 5,0 con 1 reseña");
     expect(ratingText(lead({ rating: null, reviews_count: 0 }))).toBeNull();
-  });
-
-  it("sin reseñas no inventa un rating ni elogia", () => {
-    const text = suggestedMessage(lead({ rating: null, reviews_count: 0 }));
-    expect(text).toContain("en Google Maps (Ferretería).");
-    expect(text).not.toContain("★");
-    expect(text).not.toContain("reputación");
-  });
-
-  it("si no se leyó el rubro de Maps usa el rubro buscado", () => {
     expect(rubro(lead({ detected_category: null }))).toBe("Ferreterias");
-  });
-
-  it("el gancho cambia según su presencia web y nombra la red que usa", () => {
-    expect(suggestedMessage(lead({ website_type: "social_media", raw_website: "https://instagram.com/x" })))
-      .toContain("se manejan por Instagram");
-    expect(suggestedMessage(lead({ website_type: "aggregator" }))).toContain("dependen de una plataforma");
-    expect(suggestedMessage(lead({ website_type: "custom_domain", raw_website: "https://x.com.ar" }))).toContain("ya tienen su página web");
-  });
-
-  it("menciona los horarios solo si se sabe que faltan en la ficha", () => {
-    const profile = { hours: false, about: true, booking: false, order: false, menu: false };
-    expect(suggestedMessage(lead({ maps_profile: profile }))).toContain("no figuran los horarios");
-    expect(suggestedMessage(lead({ maps_profile: { ...profile, hours: true } }))).not.toContain("no figuran los horarios");
-    expect(suggestedMessage(lead({ maps_profile: null }))).not.toContain("no figuran los horarios");
-  });
-
-  it("elogia solo con buena reputación de verdad", () => {
-    expect(suggestedMessage(lead({ rating: 4.7, reviews_count: 300 }))).toContain("Muy buena reputación");
-    expect(suggestedMessage(lead({ rating: 3.6, reviews_count: 300 }))).not.toContain("reputación");
   });
 
   it("los nombres en mayúsculas se leen normales y las siglas quedan", () => {
     expect(displayName("FERRETERIA SAN LORENZO")).toBe("Ferreteria San Lorenzo");
     expect(displayName("BARBERIA POPULAR (BP)")).toBe("Barberia Popular (BP)");
     expect(displayName("CASA DE LA CERVEZA")).toBe("Casa de la Cerveza");
-    expect(displayName("Pranzo e cafe")).toBe("Pranzo e cafe");
   });
 });
 
