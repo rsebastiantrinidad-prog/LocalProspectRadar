@@ -31,6 +31,7 @@ COLUMNS = (
 )
 # Columnas que se agregaron después: las bases viejas se actualizan solas al abrirse.
 _ADDED_COLUMNS = {"maps_profile": "TEXT"}
+_ADDED_RUN_COLUMNS = {"label": "TEXT"}  # nombre que el usuario le puso a la búsqueda (vacío = se muestra la zona)
 
 _LEAD_COLUMNS_SQL = """
     name              TEXT NOT NULL,
@@ -68,7 +69,8 @@ CREATE TABLE IF NOT EXISTS search_runs (
     status        TEXT NOT NULL DEFAULT 'running',  -- running | done | error | stopped
     categories    TEXT NOT NULL,                     -- JSON list
     zone          TEXT NOT NULL,                     -- descripción legible de la zona
-    params        TEXT NOT NULL DEFAULT '{{}}'       -- JSON con los parámetros de la corrida
+    params        TEXT NOT NULL DEFAULT '{{}}',      -- JSON con los parámetros de la corrida
+    label         TEXT                               -- nombre puesto a mano (vacío = se muestra la zona)
 );
 
 CREATE TABLE IF NOT EXISTS run_results (
@@ -192,6 +194,10 @@ class LeadDatabase:
             for column, kind in _ADDED_COLUMNS.items():
                 if column not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(search_runs)")}
+        for column, kind in _ADDED_RUN_COLUMNS.items():
+            if column not in have:
+                self.conn.execute(f"ALTER TABLE search_runs ADD COLUMN {column} {kind}")
         self.conn.commit()
 
     def _migrate_notes(self) -> None:
@@ -518,6 +524,14 @@ class LeadDatabase:
                  json.dumps(params or {}, ensure_ascii=False)),
             )
         return int(cur.lastrowid)
+
+    def set_run_label(self, run_id: int, label: Optional[str]) -> bool:
+        """Nombre a mano para encontrar la búsqueda después (por ejemplo, "Ferreterías · criterio nuevo").
+        Vacío o None = usar la zona, como antes. Devuelve False si la búsqueda no existe."""
+        label = (label or "").strip() or None
+        with self.conn:
+            cur = self.conn.execute("UPDATE search_runs SET label = ? WHERE id = ?", (label, run_id))
+        return cur.rowcount > 0
 
     def finish_run(self, run_id: int, status: str) -> None:
         with self.conn:

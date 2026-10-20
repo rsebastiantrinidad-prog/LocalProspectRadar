@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { api, type Search } from "../api";
 import { SortableHead, useSort, type Column } from "../components/sortable";
-import { Alert, Card, Spinner } from "../components/ui";
+import { Alert, Card, EditableLabel, Spinner } from "../components/ui";
 import type { Go } from "../App";
 import { dateTime, num } from "../format";
 import { categoriesText, errorText, reviewRangeText, SearchStatusChip } from "./shared";
@@ -12,7 +12,7 @@ const STATUS_ORDER = ["running", "done", "stopped", "error"];
 const COLUMNS: Column<Search>[] = [
   { key: "id", label: "#", value: (s) => s.id, firstDir: "desc" },
   { key: "date", label: "Fecha", value: (s) => s.started_at, firstDir: "desc" },
-  { key: "zone", label: "Zona", value: (s) => s.zone },
+  { key: "zone", label: "Nombre", value: (s) => s.label || s.zone },
   { key: "categories", label: "Rubros", value: (s) => s.categories.join(", ") },
   { key: "results", label: "Negocios", value: (s) => s.results_count, align: "right", firstDir: "desc" },
   { key: "noweb", label: "Sin web propia", value: (s) => s.no_web_count ?? 0, align: "right", firstDir: "desc", title: "Sin web, solo redes o agregador" },
@@ -30,9 +30,13 @@ export function SearchesPage({ go }: { go: Go }) {
 
   const filtered = useMemo(() => {
     const q = text.trim().toLowerCase();
-    return (searches ?? []).filter((s) => !q || `${s.zone} ${s.categories.join(" ")} #${s.id}`.toLowerCase().includes(q));
+    return (searches ?? []).filter((s) => !q || `${s.label ?? ""} ${s.zone} ${s.categories.join(" ")} #${s.id}`.toLowerCase().includes(q));
   }, [searches, text]);
   const { sorted: shown, sort, toggle } = useSort(filtered, COLUMNS, { key: "id", dir: "desc" });
+  const rename = async (id: number, label: string) => {
+    const updated = await api.renameSearch(id, label);
+    setSearches((prev) => prev?.map((s) => (s.id === id ? updated : s)) ?? prev);
+  };
   const totals = useMemo(() => ({
     businesses: (searches ?? []).reduce((n, s) => n + s.results_count, 0),
     noWeb: (searches ?? []).reduce((n, s) => n + (s.no_web_count ?? 0), 0),
@@ -72,8 +76,17 @@ export function SearchesPage({ go }: { go: Go }) {
                     <td className="num faint">{s.id}</td>
                     <td className="nowrap">{dateTime(s.started_at)}</td>
                     <td>
-                      <a href={`#/busquedas/${s.id}`} onClick={(e) => { e.preventDefault(); go("busquedas", s.id); }}>{s.zone}</a>
-                      {reviewRangeText(s.params) && <div className="small faint">{reviewRangeText(s.params)}</div>}
+                      <EditableLabel value={s.label || s.zone} placeholder="Nombre de la búsqueda"
+                        aria-label={`Nombre de la búsqueda #${s.id}`} onSave={(label) => rename(s.id, label)}>
+                        <a href={`#/busquedas/${s.id}`} onClick={(e) => { e.preventDefault(); go("busquedas", s.id); }}>
+                          {s.label || s.zone}
+                        </a>
+                      </EditableLabel>
+                      <div className="small faint">
+                        {s.label ? s.zone : null}
+                        {s.label && reviewRangeText(s.params) ? " · " : null}
+                        {reviewRangeText(s.params)}
+                      </div>
                     </td>
                     <td className="muted">{categoriesText(s.categories)}</td>
                     <td className="right num">{num(s.results_count)}</td>

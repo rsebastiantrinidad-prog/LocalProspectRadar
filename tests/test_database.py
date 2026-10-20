@@ -1,3 +1,5 @@
+import sqlite3
+
 from gmaps_scraper.models import LeadRecord, WebsiteType
 from gmaps_scraper.storage.database import LeadDatabase, export_leads
 
@@ -62,6 +64,36 @@ def test_search_runs_results_and_selective_save(tmp_path):
         db.delete_run(run)
         assert db.run_results(run) == [] and len(db.list_runs()) == 1
         assert db.saved_ids() == {"a"}  # borrar la búsqueda no toca Mis prospectos
+
+
+def test_search_runs_can_be_renamed(tmp_path):
+    with LeadDatabase(tmp_path / "leads.db") as db:
+        run = db.create_run(["ferreterias"], "2 km alrededor de -31.41, -64.18")
+        assert db.get_run(run)["label"] is None
+
+        assert db.set_run_label(run, "  Ferreterías · criterio nuevo  ")
+        assert db.get_run(run)["label"] == "Ferreterías · criterio nuevo"
+        assert db.list_runs()[0]["label"] == "Ferreterías · criterio nuevo"
+
+        assert db.set_run_label(run, "   ")  # vacío = vuelve a mostrar la zona
+        assert db.get_run(run)["label"] is None
+        assert not db.set_run_label(99, "x")
+
+
+def test_old_databases_without_the_label_column_still_work(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE search_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT,
+        status TEXT NOT NULL DEFAULT 'running', categories TEXT NOT NULL, zone TEXT NOT NULL,
+        params TEXT NOT NULL DEFAULT '{}')""")
+    conn.execute("INSERT INTO search_runs (started_at, categories, zone) VALUES ('2026-01-01', '[]', 'vieja')")
+    conn.commit()
+    conn.close()
+    with LeadDatabase(path) as db:
+        assert db.list_runs()[0]["label"] is None
+        assert db.set_run_label(1, "Ahora con nombre")
+        assert db.get_run(1)["label"] == "Ahora con nombre"
 
 
 def test_the_old_single_note_becomes_the_first_entry_of_the_history(tmp_path):

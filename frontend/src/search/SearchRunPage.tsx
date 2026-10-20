@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { api, type AppConfig, type Lead, type Search } from "../api";
-import { Alert, Card, Spinner } from "../components/ui";
+import { Alert, Card, EditableLabel, Spinner } from "../components/ui";
 import type { Go } from "../App";
 import { dateTime, num } from "../format";
 import { LiveProgress } from "./LiveProgress";
@@ -11,7 +11,9 @@ import { categoriesText, errorText, formFromSearch, Legend, popupFor, reviewRang
 import { useSearchRun } from "./useSearchRun";
 import { hasPosition, WEB, zoneFromParams } from "./web";
 
-function Summary({ search, results, config, go }: { search: Search; results: Lead[]; config: AppConfig | null; go: Go }) {
+function Summary({ search, results, config, go, onRenamed }: {
+  search: Search; results: Lead[]; config: AppConfig | null; go: Go; onRenamed: (s: Search) => void;
+}) {
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const noWeb = results.filter((l) => l.website_type !== "custom_domain").length;
@@ -31,8 +33,18 @@ function Summary({ search, results, config, go }: { search: Search; results: Lea
     }
   }
 
+  async function rename(label: string) {
+    onRenamed(await api.renameSearch(search.id, label));
+  }
+
   return (
-    <Card title={`Búsqueda #${search.id}`} subtitle={[search.zone, reviewRangeText(search.params)].filter(Boolean).join(" · ")}>
+    <Card
+      title={
+        <EditableLabel value={search.label || `Búsqueda #${search.id}`} placeholder={`Búsqueda #${search.id}`}
+          aria-label="Nombre de la búsqueda" onSave={rename} />
+      }
+      subtitle={[search.label ? `#${search.id} · ${search.zone}` : search.zone, reviewRangeText(search.params)].filter(Boolean).join(" · ")}
+    >
       <div className="stack" style={{ gap: 12 }}>
         <div className="row wrap small">
           <SearchStatusChip status={search.status} />
@@ -111,7 +123,7 @@ export function SearchRunPage({ runId, go }: { runId: number; go: Go }) {
 
       <div className="search-layout">
         <div className="stack">
-          {run.search ? <Summary search={run.search} results={run.results} config={config} go={go} /> : !run.error && <Card><Spinner label="Cargando búsqueda…" /></Card>}
+          {run.search ? <Summary search={run.search} results={run.results} config={config} go={go} onRenamed={run.setSearch} /> : !run.error && <Card><Spinner label="Cargando búsqueda…" /></Card>}
         </div>
         <div className="map-wrap">
           <MapView zone={zone} showPoints={false} markers={markers} selectedId={selectedId} onMarkerClick={setSelectedId}

@@ -157,6 +157,10 @@ class ZonePreviewIn(BaseModel):
     categories: list[str] = Field(default_factory=list, description="Vacío = la lista de rubros comunes.")
 
 
+class SearchLabelIn(BaseModel):
+    label: Optional[str] = Field(None, max_length=120, description="Vacío = quitar el nombre y volver a mostrar la zona.")
+
+
 class SearchOut(BaseModel):
     id: int
     status: Literal["running", "done", "stopped", "error"]
@@ -164,6 +168,7 @@ class SearchOut(BaseModel):
     finished_at: Optional[str] = None
     categories: list[str]
     zone: str
+    label: Optional[str] = Field(None, description="Nombre puesto a mano. Vacío = se muestra la zona.")
     params: dict
     results_count: int = 0
     no_web_count: int = Field(0, description="Resultados sin sitio propio: sin web, solo redes o agregador.")

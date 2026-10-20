@@ -10,6 +10,7 @@ export interface Search {
   finished_at: string | null;
   categories: string[];
   zone: string;
+  label: string | null;    // nombre puesto a mano (vacío = se muestra la zona)
   params: SearchParams;
   results_count: number;
   no_web_count?: number; // sin sitio propio: sin web, solo redes o agregador
@@ -483,6 +484,8 @@ export const api = {
   startSearch: (body: SearchIn) => request<Search>("/api/searches", post(body)),
   stopSearch: (id: number) => request<{ stopping: boolean }>(`/api/searches/${id}/stop`, post({})),
   deleteSearch: (id: number) => request<null>(`/api/searches/${id}`, { method: "DELETE" }),
+  renameSearch: (id: number, label: string) =>
+    request<Search>(`/api/searches/${id}`, { method: "PATCH", body: JSON.stringify({ label }) }),
   results: (id: number) => request<Lead[]>(`/api/searches/${id}/results`),
   saveResults: (id: number, ids: string[]) => request<{ saved: number }>(`/api/searches/${id}/save`, post({ ids })),
   prospects: () => request<Lead[]>("/api/prospects"),

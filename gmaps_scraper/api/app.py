@@ -31,6 +31,7 @@ from gmaps_scraper.api.schemas import (
     RemovedOut,
     SavedOut,
     SearchIn,
+    SearchLabelIn,
     SearchOut,
     StatsOut,
     ZonePreviewIn,
@@ -180,7 +181,7 @@ def create_app(
             status, finished_at = "running", None
         return SearchOut(
             id=run["id"], status=status, started_at=run["started_at"], finished_at=finished_at,
-            categories=run["categories"], zone=run["zone"], params=run["params"],
+            categories=run["categories"], zone=run["zone"], params=run["params"], label=run.get("label"),
             results_count=run["results_count"], no_web_count=run.get("no_web_count") or 0,
         )
 
@@ -278,6 +279,14 @@ def create_app(
     @app.get("/api/searches/{run_id}", response_model=SearchOut, tags=["búsquedas"])
     def get_search(run_id: int) -> SearchOut:
         with open_db() as db:
+            return search_out(require_run(db, run_id))
+
+    @app.patch("/api/searches/{run_id}", response_model=SearchOut, tags=["búsquedas"])
+    def rename_search(run_id: int, body: SearchLabelIn) -> SearchOut:
+        """Le pone un nombre a la búsqueda (para encontrarla en el historial). Vacío = vuelve a mostrar la zona."""
+        with open_db() as db:
+            if not db.set_run_label(run_id, body.label):
+                raise HTTPException(404, f"No existe la búsqueda #{run_id}")
             return search_out(require_run(db, run_id))
 
     @app.post("/api/searches/{run_id}/stop", tags=["búsquedas"], status_code=202)

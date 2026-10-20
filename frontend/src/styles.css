@@ -652,3 +652,15 @@ details[open] > summary { margin-bottom: 10px; }
 .praise-box { display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; }
 .quote-option { align-items: flex-start; line-height: 1.4; }
 .quote-option input { margin-top: 3px; }
+
+/* nombre editable (búsquedas) */
+.editable-label { display: inline-flex; align-items: center; gap: 6px; }
+.editable-label-edit {
+  flex: none; width: 20px; height: 20px; border-radius: 5px; border: 0; background: transparent;
+  color: var(--faint); cursor: pointer; padding: 0; display: grid; place-items: center; opacity: 0;
+}
+tr:hover .editable-label-edit, .card-header .editable-label-edit, .editable-label-edit:focus-visible { opacity: 1; }
+.editable-label-edit:hover { background: var(--surface-2); color: var(--teal); }
+.editable-label-edit svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.editable-label.editing { display: inline-block; width: 100%; max-width: 320px; }
+.input-inline { width: 100%; padding: 4px 8px; font-size: inherit; }

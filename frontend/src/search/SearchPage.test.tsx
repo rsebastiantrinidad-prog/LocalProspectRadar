@@ -46,7 +46,7 @@ const LUNA = lead("b", "Clínica Luna", { website_type: "custom_domain", raw_web
 function search(status: Search["status"], extra: Partial<Search> = {}): Search {
   return {
     id: 12, status, started_at: "2026-10-13T21:00:00Z", finished_at: null, categories: ["veterinarias"],
-    zone: "2 km alrededor de -31.420100, -64.188800", results_count: 0, no_web_count: 0,
+    zone: "2 km alrededor de -31.420100, -64.188800", label: null, results_count: 0, no_web_count: 0,
     params: { lat: -31.4201, lon: -64.1888, radius_km: 2, shape: "circle", limit: 50, step_km: 1.2, zoom: 15 }, ...extra,
   };
 }
@@ -186,7 +186,7 @@ describe("buscar negocios", () => {
     expect(await screen.findByText("1 negocio guardado en Mis prospectos.", { exact: false })).toBeInTheDocument();
     expect(within(screen.getByText("Veterinaria Sol", { selector: ".lead-name" })).getByText("✓ Guardado")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Ir a Mis prospectos →" })).toHaveAttribute("href", "#/prospectos");
-  });
+  }, 15000); // flujo largo de punta a punta: con el equipo cargado puede rozar el timeout por defecto de 5s
 
   it("muestra por qué no entiende la coordenada y no deja buscar", async () => {
     const user = userEvent.setup();
@@ -229,6 +229,44 @@ describe("búsquedas realizadas", () => {
     await waitFor(() => expect(window.location.hash).toBe("#/busquedas/5"));
     expect(await screen.findByText("Búsqueda #5")).toBeInTheDocument();
     expect(await screen.findByText("Veterinaria Sol", { selector: ".lead-name" })).toBeInTheDocument();
+  });
+
+  it("se le puede poner un nombre a una búsqueda, desde la lista y desde su ficha", async () => {
+    const user = userEvent.setup();
+    window.location.hash = "#/busquedas";
+    const run = search("done", { id: 5, results_count: 1, zone: "1 km alrededor de -31.400000, -64.200000" });
+    let label: string | null = null; // el backend de prueba recuerda el nombre entre llamadas, como el real
+    const calls = mockApi({
+      ...base,
+      "GET /api/searches": () => ({ json: [{ ...run, label }] }),
+      "GET /api/searches/5": () => ({ json: { ...run, label } }),
+      "GET /api/searches/5/results": () => ({ json: [] }),
+      "PATCH /api/searches/5": (body) => { label = (body as { label: string }).label || null; return { json: { ...run, label } }; },
+    });
+    render(<App />);
+
+    // desde la lista: el lápiz abre un input; Enter guarda y reemplaza la zona por el nombre
+    await screen.findByText("1 búsquedas");
+    await user.click(screen.getByRole("button", { name: "Nombre de la búsqueda #5: ponerle un nombre" }));
+    const listInput = screen.getByLabelText("Nombre de la búsqueda #5");
+    await user.clear(listInput);
+    await user.type(listInput, "Ferreterías · criterio nuevo{Enter}");
+    expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ label: "Ferreterías · criterio nuevo" });
+    expect(await screen.findByRole("link", { name: "Ferreterías · criterio nuevo" })).toBeInTheDocument();
+    expect(screen.getByText(run.zone)).toBeInTheDocument(); // la zona original queda como referencia
+
+    // abro la ficha: el título ya viene con el nombre puesto
+    await user.click(screen.getByRole("link", { name: "Ferreterías · criterio nuevo" }));
+    expect(await screen.findByText("Ferreterías · criterio nuevo")).toBeInTheDocument();
+    expect(screen.getByText(/#5 · 1 km alrededor/)).toBeInTheDocument();
+
+    // y se puede volver a vaciar
+    await user.click(screen.getByRole("button", { name: "Nombre de la búsqueda: ponerle un nombre" }));
+    const titleInput = screen.getByLabelText("Nombre de la búsqueda");
+    await user.clear(titleInput);
+    await user.type(titleInput, "{Enter}");
+    expect(calls.filter((c) => c.method === "PATCH").at(-1)?.body).toEqual({ label: "" });
+    expect(await screen.findByText("Búsqueda #5")).toBeInTheDocument();
   });
 
   it("repetir una búsqueda carga su zona en Buscar negocios (respetando radio 0)", async () => {

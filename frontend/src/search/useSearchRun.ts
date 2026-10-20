@@ -86,5 +86,5 @@ export function useSearchRun(runId: number | null) {
     setResults((prev) => prev.map((l) => (set.has(l.id) ? { ...l, saved: true } : l)));
   }, []);
 
-  return { search, results, progress, activity, error, live, markSaved };
+  return { search, results, progress, activity, error, live, markSaved, setSearch };
 }

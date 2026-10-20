@@ -185,6 +185,21 @@ def test_unknown_run_returns_404(make_client):
     assert client.post("/api/searches/99/save", json={"ids": ["x"]}).status_code == 404
     assert client.post("/api/searches/99/stop").status_code == 409
     assert client.delete("/api/searches/99").status_code == 404
+    assert client.patch("/api/searches/99", json={"label": "x"}).status_code == 404
+
+
+def test_renaming_a_search_shows_up_in_the_list_and_an_empty_label_reverts_to_the_zone(make_client):
+    client = make_client()
+    run_id = start(client)["id"]
+    wait_finished(client, run_id)
+    assert client.get(f"/api/searches/{run_id}").json()["label"] is None
+
+    renamed = client.patch(f"/api/searches/{run_id}", json={"label": "  Ferreterías · criterio nuevo  "})
+    assert renamed.json()["label"] == "Ferreterías · criterio nuevo"
+    assert client.get("/api/searches").json()[0]["label"] == "Ferreterías · criterio nuevo"
+
+    cleared = client.patch(f"/api/searches/{run_id}", json={"label": "   "})
+    assert cleared.json()["label"] is None
 
 
 # --------------------------------------------------------------------------- progreso en vivo
