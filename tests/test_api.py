@@ -155,7 +155,7 @@ def test_full_flow_search_results_save_export_delete(make_client):
     # Guardar algunos en Mis prospectos
     assert client.get("/api/prospects").json() == []
     ids = [results[0]["id"], results[2]["id"]]
-    assert client.post(f"/api/searches/{run_id}/save", json={"ids": ids}).json() == {"saved": 2}
+    assert client.post(f"/api/searches/{run_id}/save", json={"ids": ids}).json()["saved"] == 2
     assert {p["id"] for p in client.get("/api/prospects").json()} == set(ids)
     saved_flags = {r["id"]: r["saved"] for r in client.get(f"/api/searches/{run_id}/results").json()}
     assert sum(saved_flags.values()) == 2

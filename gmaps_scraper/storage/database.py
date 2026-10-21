@@ -7,6 +7,8 @@
   de cambios).
 - `prospect_notes`: las notas de cada prospecto, una por vez que se anota algo, con su fecha (se pueden editar).
 - `prospect_meta`: lo que se le asigna a mano a cada prospecto: prioridad, tags y cuándo volver a contactarlo.
+- `prospect_lists`: las listas (solapas) de Mis prospectos. Cada prospecto está en una sola (`leads.list_id`);
+  al pasar a listas, los que ya existían quedaron en "General" (antes se hace una copia de la base).
 """
 from __future__ import annotations
 
@@ -108,6 +110,15 @@ CREATE TABLE IF NOT EXISTS prospect_notes (
 );
 CREATE INDEX IF NOT EXISTS idx_prospect_notes_id ON prospect_notes (id);
 
+-- Listas (solapas) de Mis prospectos. Cada prospecto está en una sola: leads.list_id.
+CREATE TABLE IF NOT EXISTS prospect_lists (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    description TEXT,
+    position    INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
 -- Lo que se le asigna a mano a cada prospecto (mismo id que leads).
 CREATE TABLE IF NOT EXISTS prospect_meta (
     id           TEXT PRIMARY KEY,
@@ -184,9 +195,47 @@ class LeadDatabase:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), timeout=15)
         self.conn.row_factory = sqlite3.Row
+        self._backup_before_lists()
         self.conn.executescript(SCHEMA)
         self._add_missing_columns()
         self._migrate_notes()
+        self._migrate_lists()
+
+    def _backup_before_lists(self) -> Optional[Path]:
+        """La primera vez que una base con prospectos se abre con listas, antes de tocarla se guarda una copia
+        entera al lado (leads_backup_<fecha>_antes_de_listas.db)."""
+        if str(self.path) == ":memory:":
+            return None
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(leads)")}
+        if not have or "list_id" in have or self.conn.execute("SELECT 1 FROM leads LIMIT 1").fetchone() is None:
+            return None
+        target = self.path.with_name(f"{self.path.stem}_backup_{datetime.now():%Y%m%d_%H%M%S}_antes_de_listas.db")
+        copy = sqlite3.connect(str(target))
+        try:
+            self.conn.backup(copy)
+        finally:
+            copy.close()
+        return target
+
+    def _migrate_lists(self) -> None:
+        """Agrega leads.list_id y deja todos los prospectos en una lista. Se puede correr las veces que sea."""
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(leads)")}
+        had_leads = self.conn.execute("SELECT 1 FROM leads LIMIT 1").fetchone() is not None
+        if "list_id" not in have:
+            try:
+                self.conn.execute("ALTER TABLE leads ADD COLUMN list_id INTEGER")
+            except sqlite3.OperationalError as exc:  # otro proceso la agregó en el medio
+                if "duplicate column" not in str(exc).lower():
+                    raise
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_list ON leads (list_id)")
+        self.conn.execute(
+            """INSERT INTO prospect_lists (name, description, position, created_at)
+               SELECT 'General', ?, 0, ? WHERE NOT EXISTS (SELECT 1 FROM prospect_lists)""",
+            ("Los prospectos que ya tenías antes de las listas." if had_leads else None, _now()))
+        self.conn.execute(
+            "UPDATE leads SET list_id = ? WHERE list_id IS NULL OR list_id NOT IN (SELECT id FROM prospect_lists)",
+            (self.default_list_id(),))
+        self.conn.commit()
 
     def _add_missing_columns(self) -> None:
         for table in ("leads", "run_results"):
@@ -221,17 +270,19 @@ class LeadDatabase:
 
     # ------------------------------------------------------------------ Mis prospectos
 
-    def upsert(self, lead: LeadRecord) -> None:
-        self._upsert_rows([_lead_row(lead)])
+    def upsert(self, lead: LeadRecord, list_id: Optional[int] = None) -> None:
+        self._upsert_rows([_lead_row(lead)], list_id)
 
-    def _upsert_rows(self, rows: list[dict]) -> None:
+    def _upsert_rows(self, rows: list[dict], list_id: Optional[int] = None) -> None:
+        """Guarda o actualiza los datos. La lista se fija solo al entrar: uno que ya estaba no se muda."""
+        target = list_id or self.default_list_id()
         placeholders = ", ".join(f":{c}" for c in COLUMNS)
         updates = ", ".join(f"{c} = excluded.{c}" for c in COLUMNS if c != "id")
         with self.conn:
             self.conn.executemany(
-                f"INSERT INTO leads ({', '.join(COLUMNS)}) VALUES ({placeholders}) "
+                f"INSERT INTO leads ({', '.join(COLUMNS)}, list_id) VALUES ({placeholders}, :_list_id) "
                 f"ON CONFLICT(id) DO UPDATE SET {updates}",
-                rows,
+                [{**r, "_list_id": target} for r in rows],
             )
 
     def delete_leads(self, ids: Iterable[str]) -> int:
@@ -260,9 +311,13 @@ class LeadDatabase:
         no_website_only: bool = False,
         category: Optional[str] = None,
         limit: Optional[int] = None,
+        list_id: Optional[int] = None,
     ) -> list[dict]:
         sql = "SELECT * FROM leads WHERE lead_score >= ?"
         params: list = [min_score]
+        if list_id is not None:
+            sql += " AND list_id = ?"
+            params.append(list_id)
         if no_website_only:
             sql += f" AND website_type IN ({', '.join('?' for _ in NO_WEBSITE_TYPES)})"
             params.extend(t.value for t in NO_WEBSITE_TYPES)
@@ -310,8 +365,11 @@ class LeadDatabase:
             r["tags"] = json.loads(m["tags"]) if m else []
             r["next_contact"] = m["next_contact"] if m else None
         now = self.clock()
+        names = {r["id"]: r["name"] for r in self.conn.execute("SELECT id, name FROM prospect_lists")}
         for r in rows:
             r["follow_up"] = follow_up(r["status"], r["status_updated_at"], r["note_at"], r["next_contact"], now)
+            if "list_id" in r:
+                r["list_name"] = names.get(r["list_id"])
         return rows
 
     # ------------------------------------------------------------------ Prioridad, tags y recontacto
@@ -345,10 +403,111 @@ class LeadDatabase:
 
     def follow_ups(self) -> list[dict]:
         """Los prospectos que piden seguimiento hoy (sin calcular puntajes: es lo que consulta el menú seguido)."""
-        rows = [dict(r) for r in self.conn.execute("SELECT id, name FROM leads")]
+        rows = [dict(r) for r in self.conn.execute("SELECT id, name, list_id FROM leads")]
         return [{"id": r["id"], "name": r["name"], "status": r["status"], "priority": r["priority"],
-                 "follow_up": r["follow_up"]}
+                 "list_id": r["list_id"], "list_name": r["list_name"], "follow_up": r["follow_up"]}
                 for r in self._attach_status(rows) if r["follow_up"]]
+
+    # ------------------------------------------------------------------ Listas (solapas)
+
+    def default_list_id(self) -> int:
+        """La primera lista (donde entra lo que se guarda sin elegir lista)."""
+        row = self.conn.execute("SELECT id FROM prospect_lists ORDER BY position, id LIMIT 1").fetchone()
+        return int(row[0]) if row else 0
+
+    def lists(self) -> list[dict]:
+        """Las listas en orden, con cuántos prospectos tiene cada una."""
+        return [dict(r) for r in self.conn.execute(
+            """SELECT l.id, l.name, l.description, l.position, l.created_at, COUNT(p.id) AS count
+               FROM prospect_lists l LEFT JOIN leads p ON p.list_id = l.id
+               GROUP BY l.id ORDER BY l.position, l.id""")]
+
+    def get_list(self, list_id: int) -> Optional[dict]:
+        return next((l for l in self.lists() if l["id"] == list_id), None)
+
+    def _clean_list_fields(self, name: Optional[str], description: Optional[str], exclude_id: Optional[int] = None):
+        if name is not None:
+            name = " ".join(name.split())[:60]
+            if not name:
+                raise ValueError("La lista necesita un nombre")
+            clash = self.conn.execute(
+                "SELECT 1 FROM prospect_lists WHERE name = ? COLLATE NOCASE AND id != ?", (name, exclude_id or 0)).fetchone()
+            if clash:
+                raise ValueError(f"Ya hay una lista que se llama «{name}»")
+        if description is not None:
+            description = description.strip()[:300] or None
+        return name, description
+
+    def create_list(self, name: str, description: Optional[str] = None) -> dict:
+        name, description = self._clean_list_fields(name, description or "")
+        position = self.conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM prospect_lists").fetchone()[0]
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO prospect_lists (name, description, position, created_at) VALUES (?, ?, ?, ?)",
+                (name, description, position, _now()))
+        return self.get_list(int(cur.lastrowid))
+
+    def update_list(self, list_id: int, name: Optional[str] = None, description: Optional[str] = None) -> Optional[dict]:
+        """Cambia lo que se pase (None = no cambia). Una descripción vacía la borra."""
+        if self.get_list(list_id) is None:
+            return None
+        name, description_clean = self._clean_list_fields(name, description, exclude_id=list_id)
+        with self.conn:
+            if name is not None:
+                self.conn.execute("UPDATE prospect_lists SET name = ? WHERE id = ?", (name, list_id))
+            if description is not None:
+                self.conn.execute("UPDATE prospect_lists SET description = ? WHERE id = ?", (description_clean, list_id))
+        return self.get_list(list_id)
+
+    def move_to_list(self, ids: Iterable[str], list_id: int, reason: str = "") -> int:
+        """Pasa prospectos a otra lista con todo lo suyo (estado, notas, seguimiento). Queda en su historial."""
+        target = self.get_list(list_id)
+        if target is None:
+            raise ValueError("No existe esa lista")
+        names = {l["id"]: l["name"] for l in self.lists()}
+        ids = list(dict.fromkeys(ids))
+        rows: list[dict] = []
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            rows += [dict(r) for r in self.conn.execute(
+                f"""SELECT l.id, l.list_id, COALESCE(s.status, ?) AS status FROM leads l
+                    LEFT JOIN prospect_status s ON s.id = l.id
+                    WHERE l.id IN ({', '.join('?' for _ in chunk)})""", [PROSPECT_STATUSES[0], *chunk])]
+        moving = [r for r in rows if r["list_id"] != list_id]
+        if not moving:
+            return 0
+        now = _now()
+        with self.conn:
+            self.conn.executemany("UPDATE leads SET list_id = ? WHERE id = ?", [(list_id, r["id"]) for r in moving])
+            self.conn.executemany(
+                "INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)",
+                [(r["id"], r["status"],
+                  f"Movido de la lista «{names.get(r['list_id'], '?')}» a «{target['name']}»{reason}", now)
+                 for r in moving])
+        return len(moving)
+
+    def delete_list(self, list_id: int, move_to: Optional[int] = None, delete_prospects: bool = False) -> dict:
+        """Borra una lista. Si tiene prospectos, hay que decir a qué lista pasan (`move_to`) o confirmar que se
+        borran con ella (`delete_prospects`, irreversible). La última lista no se puede borrar."""
+        current = self.get_list(list_id)
+        if current is None:
+            raise LookupError("No existe esa lista")
+        if len(self.lists()) == 1:
+            raise ValueError("No se puede borrar la única lista")
+        ids = [r[0] for r in self.conn.execute("SELECT id FROM leads WHERE list_id = ?", (list_id,))]
+        moved = deleted = 0
+        if ids:
+            if move_to is not None:
+                if move_to == list_id:
+                    raise ValueError("Elegí otra lista para mover sus prospectos")
+                moved = self.move_to_list(ids, move_to, reason=f" (se borró «{current['name']}»)")
+            elif delete_prospects:
+                deleted = self.delete_leads(ids)
+            else:
+                raise ValueError(f"La lista tiene {len(ids)} prospectos: elegí a qué lista pasan o confirmá que se borran")
+        with self.conn:
+            self.conn.execute("DELETE FROM prospect_lists WHERE id = ?", (list_id,))
+        return {"moved": moved, "deleted": deleted}
 
     def update_prospect(self, lead_id: str, status: Optional[str] = None, note: Optional[str] = None) -> bool:
         """Cambia el estado de un prospecto (cada cambio queda en el historial) y, si viene, suma una nota.
@@ -600,7 +759,7 @@ class LeadDatabase:
     def run_results(self, run_id: int) -> list[dict]:
         """Resultados de una búsqueda, con `saved=True` si ya están en Mis prospectos."""
         rows = _clean_rows(self.conn.execute(
-            """SELECT rr.*, (l.id IS NOT NULL) AS saved
+            """SELECT rr.*, (l.id IS NOT NULL) AS saved, l.list_id AS saved_list_id
                FROM run_results rr LEFT JOIN leads l ON l.id = rr.id
                WHERE rr.run_id = ? ORDER BY rr.lead_score DESC, rr.reviews_count DESC""",
             (run_id,),
@@ -615,7 +774,7 @@ class LeadDatabase:
         Cada fila trae `_rowid`: el mayor valor es el cursor para la próxima consulta.
         """
         rows = _clean_rows(self.conn.execute(
-            """SELECT rr.rowid AS _rowid, rr.*, (l.id IS NOT NULL) AS saved
+            """SELECT rr.rowid AS _rowid, rr.*, (l.id IS NOT NULL) AS saved, l.list_id AS saved_list_id
                FROM run_results rr LEFT JOIN leads l ON l.id = rr.id
                WHERE rr.run_id = ? AND rr.rowid > ? ORDER BY rr.rowid""",
             (run_id, after_rowid),
@@ -624,37 +783,61 @@ class LeadDatabase:
             r["saved"] = bool(r["saved"])
         return self._enrich(rows)
 
-    def save_results(self, run_id: int, ids: Iterable[str]) -> int:
-        """Copia resultados seleccionados de una búsqueda a Mis prospectos."""
+    def save_results(self, run_id: int, ids: Iterable[str], list_id: Optional[int] = None,
+                     move_existing: bool = False) -> int:
+        """Copia resultados seleccionados de una búsqueda a Mis prospectos (a la lista `list_id`)."""
+        return self.save_results_report(run_id, ids, list_id, move_existing)["saved"]
+
+    def save_results_report(self, run_id: int, ids: Iterable[str], list_id: Optional[int] = None,
+                            move_existing: bool = False) -> dict:
         ids = list(ids)
         if not ids:
-            return 0
+            return self.save_to_list([], "", list_id, move_existing)
         rows = self.conn.execute(
             f"SELECT {', '.join(COLUMNS)} FROM run_results WHERE run_id = ? AND id IN ({', '.join('?' for _ in ids)})",
             [run_id, *ids],
         )
-        return self.save_rows([dict(r) for r in rows], f"Guardado desde la búsqueda #{run_id}")
+        return self.save_to_list([dict(r) for r in rows], f"Guardado desde la búsqueda #{run_id}", list_id, move_existing)
 
-    def save_rows(self, rows: list[dict], detail: str) -> int:
-        """Copia negocios (filas con las columnas de un resultado) a Mis prospectos. Los nuevos arrancan
-        "pendiente" con `detail` en su historial; los que ya estaban solo actualizan sus datos."""
+    def save_rows(self, rows: list[dict], detail: str, list_id: Optional[int] = None, move_existing: bool = False) -> int:
+        """Copia negocios (filas con las columnas de un resultado) a Mis prospectos. Devuelve cuántos."""
+        return self.save_to_list(rows, detail, list_id, move_existing)["saved"]
+
+    def save_to_list(self, rows: list[dict], detail: str, list_id: Optional[int] = None,
+                     move_existing: bool = False) -> dict:
+        """Guarda negocios en una lista (sin lista = la primera). Los nuevos arrancan "pendiente" con `detail` en su
+        historial. Los que ya estaban actualizan sus datos y no pierden su estado ni sus notas; si estaban en otra
+        lista, se mudan solo con `move_existing` (si no, vuelven en `elsewhere` para preguntar)."""
+        target = list_id or self.default_list_id()
+        if self.get_list(target) is None:
+            raise ValueError("No existe esa lista")
         data = [{c: (json.dumps(r.get(c)) if isinstance(r.get(c), dict) else r.get(c)) for c in COLUMNS} for r in rows]
+        report = {"saved": len(data), "list_id": target, "new": [], "moved": [], "elsewhere": []}
         if not data:
-            return 0
-        before = self.saved_ids()
-        self._upsert_rows(data)
+            return report
+        before = {r["id"]: r["list_id"] for r in self.conn.execute("SELECT id, list_id FROM leads")}
+        self._upsert_rows(data, target)
         now = _now()
-        new = [(r["id"], PROSPECT_STATUSES[0], detail, now) for r in data if r["id"] not in before]
+        report["new"] = [r["id"] for r in data if r["id"] not in before]
         with self.conn:
-            self.conn.executemany("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)", new)
-        return len(data)
+            self.conn.executemany("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)",
+                                  [(i, PROSPECT_STATUSES[0], detail, now) for i in report["new"]])
+        others = [r for r in data if r["id"] in before and before[r["id"]] != target]
+        if others and move_existing:
+            self.move_to_list([r["id"] for r in others], target)
+            report["moved"] = [r["id"] for r in others]
+        elif others:
+            names = {l["id"]: l["name"] for l in self.lists()}
+            report["elsewhere"] = [{"id": r["id"], "name": r["name"], "list_id": before[r["id"]],
+                                    "list_name": names.get(before[r["id"]])} for r in others]
+        return report
 
-    def add_manual(self, lead: LeadRecord, detail: str = "Agregado a mano") -> bool:
+    def add_manual(self, lead: LeadRecord, detail: str = "Agregado a mano", list_id: Optional[int] = None) -> bool:
         """Agrega (o actualiza) un prospecto por fuera de una búsqueda, por ejemplo desde un link de Maps
         pegado a mano. Devuelve True si ya estaba guardado (se actualizan sus datos; no se reinicia su
-        estado ni sus notas)."""
+        estado ni sus notas, ni se cambia de lista)."""
         existed = lead.id in self.saved_ids()
-        self.save_rows([_lead_row(lead)], detail)
+        self.save_to_list([_lead_row(lead)], detail, list_id)
         return existed
 
     def delete_run(self, run_id: int) -> None:
@@ -667,7 +850,7 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
     """Escribe los leads como 'xlsx' o 'csv' en una ruta o en un buffer binario."""
     import pandas as pd
 
-    extra = [c for c in ("distance_km", "status", "priority", "tags", "next_contact", "note", "note_at")
+    extra = [c for c in ("distance_km", "list_name", "status", "priority", "tags", "next_contact", "note", "note_at")
              if rows and c in rows[0]]
     df = pd.DataFrame(rows, columns=[c for c in COLUMNS if c != "maps_profile"] + extra)
     if "tags" in df.columns:

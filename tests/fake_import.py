@@ -23,6 +23,7 @@ def main() -> int:
     ap.add_argument("--db", required=True)
     ap.add_argument("--fail", action="store_true")
     ap.add_argument("--slow", type=float, default=0)
+    ap.add_argument("--list-id", type=int, default=None)
     args = ap.parse_args()
 
     if args.slow:
@@ -37,7 +38,7 @@ def main() -> int:
         website_type=WebsiteType.NONE, reviews_count=12, rating=4.6, maps_url=args.url,
     )
     with LeadDatabase(args.db) as db:
-        existed = db.add_manual(lead, "Agregado a mano desde un link de Maps")
+        existed = db.add_manual(lead, "Agregado a mano desde un link de Maps", args.list_id)
     print("RESULTADO " + json.dumps({"id": lead.id, "name": lead.name, "existed": existed}, ensure_ascii=False), flush=True)
     return 0
 

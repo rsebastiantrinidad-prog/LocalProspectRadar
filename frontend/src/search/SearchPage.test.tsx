@@ -182,7 +182,7 @@ describe("buscar negocios", () => {
     expect(screen.getByText("Veterinaria Sol", { selector: ".lead-name" }).closest("tr")).toHaveClass("selected");
     await user.click(screen.getByRole("checkbox", { name: "Marcar Veterinaria Sol" }));
     await user.click(screen.getByRole("button", { name: "Guardar en Mis prospectos (1)" }));
-    expect(calls.find((c) => c.path === "/api/searches/12/save")?.body).toEqual({ ids: ["a"] });
+    expect(calls.find((c) => c.path === "/api/searches/12/save")?.body).toEqual({ ids: ["a"], list_id: null, move_existing: false });
     expect(await screen.findByText("1 negocio guardado en Mis prospectos.", { exact: false })).toBeInTheDocument();
     expect(within(screen.getByText("Veterinaria Sol", { selector: ".lead-name" })).getByText("✓ Guardado")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Ir a Mis prospectos →" })).toHaveAttribute("href", "#/prospectos");

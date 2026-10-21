@@ -65,6 +65,8 @@ class EvidenceIn(BaseModel):
 
 class SectorProspectsIn(BaseModel):
     lead_ids: list[str] = Field(..., min_length=1, max_length=500, description="Negocios del panel a guardar.")
+    list_id: Optional[int] = Field(None, description="Lista de Mis prospectos. Vacío = la primera.")
+    move_existing: bool = Field(False, description="Los que ya estaban en otra lista, mudarlos a esta.")
 
 
 class ContextSectorIn(BaseModel):
@@ -230,12 +232,22 @@ def register_deep_routes(app: FastAPI, runner: DeepRunner, scraper_busy: Callabl
         by_sector: dict[str, list[dict]] = {}
         for lead_id, row in rows.items():
             by_sector.setdefault(sector_of.get(lead_id) or row.get("query_category") or "", []).append(row)
+        moved: list[str] = []
+        elsewhere: list[dict] = []
         with open_leads() as db:
+            if body.list_id is not None and db.get_list(body.list_id) is None:
+                raise HTTPException(422, "No existe esa lista")
             before = db.saved_ids()
             for sector, group in by_sector.items():
-                db.save_rows(group, f"Guardado desde el análisis del sector ({sector})" if sector else "Guardado desde el análisis del sector")
+                report = db.save_to_list(
+                    group, f"Guardado desde el análisis del sector ({sector})" if sector else "Guardado desde el análisis del sector",
+                    body.list_id, body.move_existing)
+                moved += report["moved"]
+                elsewhere += report["elsewhere"]
+                target = report["list_id"]
         return {"saved": len(rows), "new": sum(1 for i in rows if i not in before),
-                "missing": [i for i in ids if i not in rows]}
+                "missing": [i for i in ids if i not in rows], "list_id": target if rows else body.list_id,
+                "moved": len(moved), "elsewhere": elsewhere}
 
     @app.post("/api/sector/context", tags=["sector"])
     def sector_context(body: ContextIn) -> dict:

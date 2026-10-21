@@ -92,6 +92,9 @@ def scrape(
     save_all: bool = typer.Option(
         False, "--save-all", help="Además de registrar los resultados, guardarlos todos en Mis prospectos."
     ),
+    save_list_id: Optional[int] = typer.Option(
+        None, "--list-id", help="Con --save-all: en qué lista de Mis prospectos (por defecto, la primera)."
+    ),
     headless: bool = typer.Option(True, "--headless/--show-browser", help="Ocultar o mostrar el navegador."),
     db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="Ruta de la base SQLite."),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
@@ -244,7 +247,7 @@ def scrape(
                                 db.save_reputation(lead.id, raw.reputation)
                             db.add_result(run_id, lead, distance)
                             if save_all:
-                                db.upsert(lead)
+                                db.upsert(lead, save_list_id)
                             saved += 1
                             saved_in_category += 1
                             neg = raw.reputation.negative_ratio if raw.reputation else None
@@ -290,6 +293,7 @@ def import_url(
     ),
     headless: bool = typer.Option(True, "--headless/--show-browser", help="Ocultar o mostrar el navegador."),
     db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="Ruta de la base SQLite."),
+    list_id: Optional[int] = typer.Option(None, "--list-id", help="Lista de Mis prospectos (por defecto, la primera)."),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Agrega un negocio puntual a Mis prospectos a partir del link de su ficha de Maps, sin pasar por una
@@ -306,7 +310,7 @@ def import_url(
             typer.echo("No se pudo leer esa ficha de Maps. Probá pegando el link que copia 'Compartir' desde la ficha.", err=True)
             raise typer.Exit(code=1)
         lead = build_lead(place, "agregado a mano")
-        existed = db.add_manual(lead, "Agregado a mano desde un link de Maps")
+        existed = db.add_manual(lead, "Agregado a mano desde un link de Maps", list_id)
     log.info("%s: %s", "Actualizado" if existed else "Agregado", lead.name)
     # línea aparte para que la API la distinga del resto del log (no hay progreso que seguir: es un solo negocio)
     print("RESULTADO " + json.dumps({"id": lead.id, "name": lead.name, "existed": existed}, ensure_ascii=False), flush=True)

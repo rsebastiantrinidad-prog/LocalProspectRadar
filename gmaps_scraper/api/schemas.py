@@ -229,6 +229,8 @@ class FollowUpItemOut(BaseModel):
     name: str
     status: str
     priority: Optional[str] = None
+    list_id: Optional[int] = None
+    list_name: Optional[str] = None
     follow_up: FollowUpOut
 
 
@@ -262,6 +264,9 @@ class LeadOut(BaseModel):
     prospect_score: Optional[ProspectScoreOut] = None
     distance_km: Optional[float] = None
     saved: Optional[bool] = Field(None, description="Solo en resultados: ya está en Mis prospectos.")
+    saved_list_id: Optional[int] = Field(None, description="Solo en resultados: en qué lista de Mis prospectos está.")
+    list_id: Optional[int] = Field(None, description="Solo en Mis prospectos: su lista.")
+    list_name: Optional[str] = None
     reputation: Optional[ReputationOut] = None
     status: Optional[str] = Field(None, description="Solo en Mis prospectos: columna del tablero.")
     status_updated_at: Optional[str] = Field(None, description="Desde cuándo está en esa columna.")
@@ -279,6 +284,8 @@ ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rec
 
 class ImportPlaceIn(BaseModel):
     url: str = Field(..., min_length=10, description="Link de la ficha de Maps (el que copia 'Compartir').")
+    list_id: Optional[int] = Field(None, description="Lista de Mis prospectos. Vacío = la primera.")
+    move_existing: bool = Field(False, description="Si ya estaba en otra lista, mudarlo a esta.")
 
     @field_validator("url")
     @classmethod
@@ -328,8 +335,52 @@ class IdsIn(BaseModel):
     ids: list[str] = Field(min_length=1)
 
 
+class SaveIn(IdsIn):
+    list_id: Optional[int] = Field(None, description="Lista de Mis prospectos. Vacío = la primera.")
+    move_existing: bool = Field(False, description="Los que ya estaban en otra lista, mudarlos a esta.")
+
+
+class ElsewhereOut(BaseModel):
+    id: str
+    name: str
+    list_id: Optional[int] = None
+    list_name: Optional[str] = None
+
+
 class SavedOut(BaseModel):
     saved: int
+    list_id: Optional[int] = None
+    new: int = 0
+    moved: int = 0
+    elsewhere: list[ElsewhereOut] = Field(default_factory=list, description="Ya estaban en otra lista y no se mudaron.")
+
+
+class ProspectListOut(BaseModel):
+    id: int
+    name: str
+    description: Optional[str] = None
+    position: int = 0
+    created_at: str
+    count: int = 0
+
+
+class ProspectListIn(BaseModel):
+    name: str = Field(..., max_length=60)
+    description: Optional[str] = Field(None, max_length=300)
+
+
+class ProspectListUpdateIn(BaseModel):
+    name: Optional[str] = Field(None, max_length=60)
+    description: Optional[str] = Field(None, max_length=300, description="Vacío = sin descripción.")
+
+
+class MoveIn(IdsIn):
+    list_id: int
+
+
+class ListDeletedOut(BaseModel):
+    moved: int
+    deleted: int
 
 
 class RemovedOut(BaseModel):

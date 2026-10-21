@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
 
-import { api, type Lead, type Priority, type ProspectStatus, type Quadrant } from "../api";
+import { api, type Lead, type Priority, type ProspectList, type ProspectStatus, type Quadrant } from "../api";
 import type { Go } from "../App";
 import { Alert, Spinner } from "../components/ui";
 import { num, pct, plural } from "../format";
 import { WEB } from "../search/web";
 import { AddProspectDialog } from "./AddProspectDialog";
 import { addDays, allTags, dayText, FollowUpBadge, notifyFollowUps, PRIORITIES, PRIORITY_ORDER, PriorityChip, priorityRank } from "./followup";
+import { DeleteListDialog, ListDialog, rememberList, useLists } from "./lists";
 import { ProspectDrawer } from "./ProspectDrawer";
 import { removeWarning } from "./remove";
 import { QUADRANT_ORDER, QUADRANTS, QuadrantChip } from "./score";
@@ -16,8 +17,8 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function Card({ lead, onOpen, onRemove, onDragStart }: {
-  lead: Lead; onOpen: () => void; onRemove: () => void; onDragStart: (e: DragEvent) => void;
+function Card({ lead, listName, onOpen, onRemove, onDragStart }: {
+  lead: Lead; listName?: string | null; onOpen: () => void; onRemove: () => void; onDragStart: (e: DragEvent) => void;
 }) {
   const rep = lead.reputation;
   const since = daysSince(lead.status_updated_at);
@@ -25,6 +26,7 @@ function Card({ lead, onOpen, onRemove, onDragStart }: {
     <div className="kanban-card-wrap">
     <button className="kanban-card" draggable onDragStart={onDragStart} onClick={onOpen} aria-label={`Abrir ${lead.name}`}>
       <span className="kanban-card-title">{lead.name}</span>
+      {listName && <span className="list-tag" title="Lista">{listName}</span>}
       <span className="small faint">{lead.detected_category ?? lead.query_category}</span>
       <span className="row wrap" style={{ gap: 6 }}>
         <PriorityChip priority={lead.priority} />
@@ -57,7 +59,11 @@ function Card({ lead, onOpen, onRemove, onDragStart }: {
   );
 }
 
-export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollowUps?: boolean }) {
+export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
+  go: Go;
+  onlyFollowUps?: boolean;
+  listId?: number | null;                    // la solapa abierta (#/prospectos/3); sin lista = "Todas"
+}) {
   const [leads, setLeads] = useState<Lead[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -70,15 +76,30 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
   const [openId, setOpenId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<ProspectStatus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [editing, setEditing] = useState<ProspectList | "new" | null>(null);
+  const [deleting, setDeleting] = useState<ProspectList | null>(null);
+  const { lists } = useLists();
+  const active = listId != null ? lists?.find((l) => l.id === listId) ?? null : null;
+  useEffect(() => rememberList(active?.id), [active?.id]); // al guardar se propone la última lista que miraste
 
-  useEffect(() => {
+  const reloadLeads = useCallback(() => {
     api.prospects().then(setLeads).catch((e) => setError(errorText(e)));
   }, []);
+  useEffect(reloadLeads, [reloadLeads]);
 
-  const categories = useMemo(() => [...new Set((leads ?? []).map((l) => l.query_category))].sort((a, b) => a.localeCompare(b, "es")), [leads]);
+  const listNames = useMemo(() => new Map((lists ?? []).map((l) => [l.id, l.name])), [lists]);
+  const countByList = useMemo(() => {
+    const c = new Map<number, number>();
+    for (const l of leads ?? []) if (l.list_id != null) c.set(l.list_id, (c.get(l.list_id) ?? 0) + 1);
+    return c;
+  }, [leads]);
+  // lo de la solapa abierta (en "Todas", todo)
+  const inList = useMemo(() => (leads ?? []).filter((l) => !active || l.list_id === active.id), [leads, active]);
+
+  const categories = useMemo(() => [...new Set(inList.map((l) => l.query_category))].sort((a, b) => a.localeCompare(b, "es")), [inList]);
   const shown = useMemo(() => {
     const q = text.trim().toLowerCase();
-    return (leads ?? []).filter((l) => (!category || l.query_category === category)
+    return inList.filter((l) => (!category || l.query_category === category)
       && (!quadrant || l.prospect_score?.quadrant === quadrant)
       && (!priority || (priority === "none" ? !l.priority : l.priority === priority))
       && (!tag || (l.tags ?? []).includes(tag))
@@ -88,17 +109,17 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
       .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority)
         || Number(!!b.follow_up) - Number(!!a.follow_up)
         || (b.prospect_score?.priority ?? -1) - (a.prospect_score?.priority ?? -1));
-  }, [leads, text, category, quadrant, priority, tag, followUps]);
-  const tags = useMemo(() => allTags(leads ?? []), [leads]);
+  }, [inList, text, category, quadrant, priority, tag, followUps]);
+  const tags = useMemo(() => allTags(leads ?? []), [leads]); // sugerencias de todas las listas
   const pending = useMemo(() => {
-    const items = (leads ?? []).filter((l) => l.follow_up);
+    const items = inList.filter((l) => l.follow_up);
     return { total: items.length, due: items.filter((l) => l.follow_up!.kind === "due").length };
-  }, [leads]);
+  }, [inList]);
   const quadrantCounts = useMemo(() => {
     const c: Partial<Record<Quadrant, number>> = {};
-    for (const l of leads ?? []) if (l.prospect_score?.quadrant) c[l.prospect_score.quadrant] = (c[l.prospect_score.quadrant] ?? 0) + 1;
+    for (const l of inList) if (l.prospect_score?.quadrant) c[l.prospect_score.quadrant] = (c[l.prospect_score.quadrant] ?? 0) + 1;
     return c;
-  }, [leads]);
+  }, [inList]);
 
   const replace = useCallback((lead: Lead) => setLeads((prev) => prev?.map((l) => (l.id === lead.id ? lead : l)) ?? prev), []);
 
@@ -157,10 +178,31 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
         </div>
         <div className="row">
           <button className="btn btn-primary btn-sm" onClick={() => setAddOpen(true)}>Agregar prospecto</button>
-          <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("xlsx")} download>Exportar a Excel</a>
-          <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("csv")} download>CSV</a>
+          <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("xlsx", active?.id)} download>Exportar a Excel</a>
+          <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("csv", active?.id)} download>CSV</a>
         </div>
       </div>
+
+      {lists && (
+        <div className="tabs prospect-tabs" role="tablist" aria-label="Listas de prospectos">
+          <a role="tab" aria-selected={!active} className={`tab${!active ? " active" : ""}`} href="#/prospectos">
+            Todas · {num(leads?.length ?? 0)}
+          </a>
+          {lists.map((l) => (
+            <a key={l.id} role="tab" aria-selected={active?.id === l.id} className={`tab${active?.id === l.id ? " active" : ""}`}
+              href={`#/prospectos/${l.id}`} title={l.description ?? undefined}>
+              {l.name} · {num(countByList.get(l.id) ?? 0)}
+            </a>
+          ))}
+          <button type="button" className="tab tab-add" onClick={() => setEditing("new")}>＋ Nueva lista</button>
+        </div>
+      )}
+      {active && (
+        <div className="list-head">
+          <span className={`small ${active.description ? "muted" : "faint"}`}>{active.description ?? "Sin descripción."}</span>
+          <button className="btn btn-ghost btn-sm" onClick={() => setEditing(active)}>Editar lista</button>
+        </div>
+      )}
 
       {error && <div style={{ marginBottom: 14 }}><Alert kind="error">{error}</Alert></div>}
       {pending.total > 0 && (
@@ -182,6 +224,13 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
           <div className="row" style={{ justifyContent: "center" }}>
             <button className="btn btn-primary" onClick={() => go("busquedas")}>Ver búsquedas</button>
             <button className="btn btn-ghost" onClick={() => setAddOpen(true)}>Agregar prospecto</button>
+          </div>
+        </div>
+      ) : active && inList.length === 0 ? (
+        <div className="card empty">
+          <p>La lista «{active.name}» está vacía. Elegila al guardar negocios desde una búsqueda o el panel del sector, o agregá uno con su link de Maps.</p>
+          <div className="row" style={{ justifyContent: "center" }}>
+            <button className="btn btn-primary" onClick={() => setAddOpen(true)}>Agregar prospecto</button>
           </div>
         </div>
       ) : (
@@ -213,7 +262,7 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
               </button>
             ))}
             <span className="spacer" />
-            <span className="small muted">{num(shown.length)} de {num(leads.length)} prospectos</span>
+            <span className="small muted">{num(shown.length)} de {num(inList.length)} prospectos</span>
           </div>
 
           <div className="kanban">
@@ -230,7 +279,8 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
                   </header>
                   <div className="kanban-cards">
                     {cards.map((l) => (
-                      <Card key={l.id} lead={l} onOpen={() => setOpenId(l.id)} onRemove={() => remove(l)}
+                      <Card key={l.id} lead={l} listName={!active && (lists?.length ?? 0) > 1 ? listNames.get(l.list_id ?? -1) : null}
+                        onOpen={() => setOpenId(l.id)} onRemove={() => remove(l)}
                         onDragStart={(e) => { e.dataTransfer.setData("text/plain", l.id); e.dataTransfer.effectAllowed = "move"; }} />
                     ))}
                     {cards.length === 0 && <span className="kanban-empty">Arrastrá acá</span>}
@@ -244,9 +294,23 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
 
       {open && (
         <ProspectDrawer lead={open} onClose={() => setOpenId(null)} onMove={move} onSaved={replace} tagSuggestions={tags}
+          lists={lists ?? []}
           onRemoved={(id) => { setLeads((prev) => prev?.filter((l) => l.id !== id) ?? prev); setOpenId(null); }} />
       )}
-      {addOpen && <AddProspectDialog onClose={() => setAddOpen(false)} onAdded={addProspect} />}
+      {addOpen && (
+        <AddProspectDialog lists={lists ?? []} defaultListId={active?.id ?? null}
+          onClose={() => setAddOpen(false)} onAdded={addProspect} />
+      )}
+      {editing && (
+        <ListDialog list={editing === "new" ? undefined : editing} onClose={() => setEditing(null)}
+          onSaved={(l) => { const created = editing === "new"; setEditing(null); if (created) go("prospectos", l.id); }}
+          onDelete={editing !== "new" ? () => { setDeleting(editing); setEditing(null); } : undefined} />
+      )}
+      {deleting && (
+        <DeleteListDialog list={deleting} lists={lists ?? []} count={countByList.get(deleting.id) ?? 0}
+          onClose={() => setDeleting(null)}
+          onDeleted={(r) => { setDeleting(null); reloadLeads(); notifyFollowUps(); go("prospectos", r.moveTo); }} />
+      )}
     </div>
   );
 }

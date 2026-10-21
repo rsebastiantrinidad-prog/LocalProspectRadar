@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 
-import { api, type Lead, type Quadrant, type WebsiteType } from "../api";
+import { api, type Elsewhere, type Lead, type Quadrant, type WebsiteType } from "../api";
 import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Card } from "../components/ui";
 import { num, pct, plural } from "../format";
+import { ElsewhereNotice, ListPicker, pickList, rememberList, useLists } from "../prospects/lists";
 import { MessageDialog } from "../prospects/MessageDialog";
 import { confidenceText, QUADRANT_ORDER, QUADRANTS, QuadrantChip, scoreTitle } from "../prospects/score";
 import { WEB, WEB_ORDER } from "./web";
@@ -31,7 +32,7 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
   live: boolean;
   selectedId: string | null;
   onSelect: (id: string) => void;
-  onSaved: (ids: string[]) => void;
+  onSaved: (ids: string[], listId: number | null) => void;
   onOpenProspects?: () => void;
 }) {
   const [web, setWeb] = useState<WebsiteType | "all">("all");
@@ -42,6 +43,12 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [messageFor, setMessageFor] = useState<Lead | null>(null);
+  // en qué lista de Mis prospectos se guarda (se propone la última usada)
+  const { lists } = useLists();
+  const [target, setTarget] = useState<number | null>(null);
+  const listId = target ?? pickList(lists);
+  const listName = (id: number | null | undefined) => lists?.find((l) => l.id === id)?.name;
+  const [elsewhere, setElsewhere] = useState<{ items: Elsewhere[]; listId: number | null }>({ items: [], listId: null });
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -83,10 +90,19 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
     setSaving(true);
     setMessage(null);
     try {
-      const { saved } = await api.saveResults(runId, selected);
-      onSaved(selected);
+      const r = await api.saveResults(runId, selected, listId);
+      const savedIn = r.list_id ?? listId; // una API vieja no devuelve la lista ni los que estaban en otra
+      const others = r.elsewhere ?? [];
+      rememberList(savedIn);
+      const already = new Set(others.map((e) => e.id));
+      const here = selected.filter((id) => !already.has(id));
+      onSaved(here, savedIn);
       setChecked(new Set());
-      setMessage({ kind: "info", text: `${plural(saved, "negocio guardado", "negocios guardados")} en Mis prospectos.` });
+      setElsewhere({ items: others, listId: savedIn });
+      const where = listName(savedIn);
+      setMessage(here.length
+        ? { kind: "info", text: `${plural(here.length, "negocio guardado", "negocios guardados")} en Mis prospectos${where ? `, en «${where}»` : ""}.` }
+        : null);
     } catch (e) {
       setMessage({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -104,6 +120,9 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
             {selected.length ? `Exportar ${selected.length} a Excel` : "Exportar todo a Excel"}
           </a>
           <a className="btn btn-ghost btn-sm" href={api.exportUrl(runId, "csv", selected)} download>CSV</a>
+          {lists && lists.length > 0 && (
+            <ListPicker id="results-list" label="Lista donde guardar" lists={lists} value={listId} onChange={setTarget} />
+          )}
           <button className="btn btn-primary btn-sm" disabled={!selected.length || saving} onClick={save}>
             {saving ? "Guardando…" : `Guardar en Mis prospectos${selected.length ? ` (${selected.length})` : ""}`}
           </button>
@@ -145,6 +164,12 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
           </Alert>
         </div>
       )}
+      {elsewhere.items.length > 0 && (
+        <div style={{ marginBottom: 12 }}>
+          <ElsewhereNotice items={elsewhere.items} target={lists?.find((l) => l.id === elsewhere.listId)}
+            onMoved={(ids) => { onSaved(ids, elsewhere.listId); setElsewhere({ items: [], listId: null }); }} />
+        </div>
+      )}
       {!hasReputation && leads.length > 0 && !live && (
         <div style={{ marginBottom: 12 }}>
           <Alert kind="info">Esta búsqueda no tiene reputación (estrellas y % de quejas). Repetila para obtenerla.</Alert>
@@ -168,7 +193,11 @@ export function ResultsTable({ runId, leads, live, selectedId, onSelect, onSaved
                       <input type="checkbox" checked={checked.has(l.id)} onChange={() => toggle(l.id)} aria-label={`Marcar ${l.name}`} />
                     </td>
                     <td>
-                      <div className="lead-name">{l.name}{l.saved && <span className="chip teal" style={{ marginLeft: 6 }}>✓ Guardado</span>}</div>
+                      <div className="lead-name">{l.name}{l.saved && (
+                        <span className="chip teal" style={{ marginLeft: 6 }}>
+                          ✓ {listName(l.saved_list_id) ? `En «${listName(l.saved_list_id)}»` : "Guardado"}
+                        </span>
+                      )}</div>
                       <div className="small faint">{l.detected_category ?? l.query_category}{l.address ? ` · ${l.address}` : ""}</div>
                     </td>
                     <td>

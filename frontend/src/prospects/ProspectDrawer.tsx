@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 
-import { api, type InstagramState, type Lead, type Priority, type ProspectEvent, type ProspectNote, type ProspectStatus } from "../api";
+import { api, type InstagramState, type Lead, type Priority, type ProspectEvent, type ProspectList, type ProspectNote, type ProspectStatus } from "../api";
 import { Alert, Spinner } from "../components/ui";
 import { dateTime, num, pct } from "../format";
 import { WEB } from "../search/web";
 import { addDays, dayText, FollowUpBadge, notifyFollowUps, PRIORITIES, PRIORITY_ORDER, TagsInput } from "./followup";
+import { notifyLists } from "./lists";
 import { MessageDialog } from "./MessageDialog";
 import { removeWarning } from "./remove";
 import { ScoreSection } from "./score";
@@ -106,13 +107,14 @@ function FollowUpSection({ lead, tagSuggestions, onChange, saving }: {
 }
 
 // Ficha de un prospecto: contacto, estado, seguimiento, notas (con fecha, editables) e historial.
-export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagSuggestions = [] }: {
+export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagSuggestions = [], lists = [] }: {
   lead: Lead;
   onClose: () => void;
   onMove: (id: string, status: ProspectStatus) => Promise<void>;
   onSaved: (lead: Lead) => void;
   onRemoved: (id: string) => void;
   tagSuggestions?: string[];
+  lists?: ProspectList[];
 }) {
   const [draft, setDraft] = useState("");
   const [notes, setNotes] = useState<ProspectNote[] | null>(null);
@@ -137,7 +139,7 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
     let alive = true;
     api.prospectEvents(lead.id).then((e) => alive && setEvents(e)).catch(() => alive && setEvents([]));
     return () => { alive = false; };
-  }, [lead.id, lead.status]);
+  }, [lead.id, lead.status, lead.list_id]); // mover de lista también queda en el historial
 
   useEffect(() => {
     // con el mensaje sugerido abierto, Escape cierra solo el mensaje
@@ -197,6 +199,18 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
     } catch (e) {
       setMessage({ kind: "error", text: errorText(e) });
       throw e;
+    }
+  }
+
+  // pasa a otra lista con todo lo suyo (estado, notas, seguimiento)
+  async function moveToList(listId: number) {
+    setMessage(null);
+    try {
+      await api.moveProspects([lead.id], listId);
+      onSaved(await api.prospect(lead.id));
+      notifyLists();
+    } catch (e) {
+      setMessage({ kind: "error", text: errorText(e) });
     }
   }
 
@@ -261,6 +275,16 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
             </select>
             {lead.status_updated_at && <span className="hint">En esta columna {daysSince(lead.status_updated_at)}.</span>}
           </div>
+
+          {lists.length > 1 && (
+            <div className="field">
+              <label htmlFor="p-list">Lista</label>
+              <select id="p-list" className="select" value={lead.list_id ?? ""} onChange={(e) => moveToList(Number(e.target.value))}>
+                {lists.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              </select>
+              <span className="hint">Se mueve con su estado, notas y seguimiento.</span>
+            </div>
+          )}
 
           <FollowUpSection lead={lead} tagSuggestions={tagSuggestions} onChange={saveMeta} saving={savingMeta} />
 

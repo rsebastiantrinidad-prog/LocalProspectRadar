@@ -118,7 +118,8 @@ def test_dashboard_businesses_go_to_my_prospects(make_client, configured):
 
     ids = [b["id"] for b in biz]
     r = client.post("/api/sector/prospects", json={"lead_ids": ids[:2] + ["no-existe"]})
-    assert r.status_code == 200 and r.json() == {"saved": 2, "new": 2, "missing": ["no-existe"]}
+    assert r.status_code == 200
+    assert {k: r.json()[k] for k in ("saved", "new", "missing")} == {"saved": 2, "new": 2, "missing": ["no-existe"]}
     prospects = {p["id"]: p for p in client.get("/api/prospects").json()}
     assert set(prospects) == set(ids[:2])
     # con lo que vio el buscador de Maps: web, teléfono y rating
@@ -133,7 +134,7 @@ def test_dashboard_businesses_go_to_my_prospects(make_client, configured):
     client.patch(f"/api/prospects/{ids[0]}", json={"status": "contactado"})
     assert {b["id"] for b in client.get("/api/sector/dashboard").json()["businesses"] if b["saved"]} == set(ids[:2])
     again = client.post("/api/sector/prospects", json={"lead_ids": ids})
-    assert again.json() == {"saved": 3, "new": 1, "missing": []}
+    assert {k: again.json()[k] for k in ("saved", "new", "missing")} == {"saved": 3, "new": 1, "missing": []}
     assert next(p for p in client.get("/api/prospects").json() if p["id"] == ids[0])["status"] == "contactado"
     assert client.post("/api/sector/prospects", json={"lead_ids": []}).status_code == 422
 
@@ -232,3 +233,21 @@ def test_ctrl_c_still_tells_the_running_analysis_to_stop(tmp_path):
 
     asyncio.run(main())
     assert runner._stop.is_set()
+
+
+
+def test_dashboard_businesses_can_go_to_a_chosen_list(make_client, configured):
+    client = make_client(n=3, deep_engine_factory=fake_engine)
+    finished(client, client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1}).json()["id"])
+    ids = [b["id"] for b in client.get("/api/sector/dashboard").json()["businesses"]]
+    norte = client.post("/api/prospect-lists", json={"name": "Norte"}).json()["id"]
+    assert client.post("/api/sector/prospects", json={"lead_ids": ids[:1], "list_id": 999}).status_code == 422
+    r = client.post("/api/sector/prospects", json={"lead_ids": ids[:2], "list_id": norte}).json()
+    assert r["list_id"] == norte and r["new"] == 2
+    assert {p["id"] for p in client.get("/api/prospects", params={"list_id": norte}).json()} == set(ids[:2])
+    # ya están en Norte: guardarlos en la primera lista no los muda, salvo que se pida
+    general = client.get("/api/prospect-lists").json()[0]["id"]
+    r = client.post("/api/sector/prospects", json={"lead_ids": ids[:1], "list_id": general}).json()
+    assert [e["list_name"] for e in r["elsewhere"]] == ["Norte"] and r["moved"] == 0
+    r = client.post("/api/sector/prospects", json={"lead_ids": ids[:1], "list_id": general, "move_existing": True}).json()
+    assert r["moved"] == 1

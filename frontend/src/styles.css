@@ -523,6 +523,12 @@ details[open] > summary { margin-bottom: 10px; }
 }
 .tab:hover { color: var(--text); }
 .tab.active { color: var(--text); border-bottom-color: var(--orange); }
+.prospect-tabs { margin: 0 0 10px; flex-wrap: wrap; }
+.tab-add { background: none; border: 0; border-bottom: 2px solid transparent; cursor: pointer; font: inherit; font-weight: 600; color: var(--teal); }
+.tab-add:hover { color: var(--text); }
+.list-head { display: flex; align-items: center; gap: 10px; margin: -2px 0 14px; }
+.list-tag { align-self: flex-start; font-size: 11px; color: var(--muted); border: 1px solid var(--border-strong); border-radius: 4px; padding: 0 6px; }
+.select-sm { padding: 5px 8px; font-size: 13px; }
 .tab-note { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--teal); text-decoration: none; }
 
 .dash { gap: 16px; }

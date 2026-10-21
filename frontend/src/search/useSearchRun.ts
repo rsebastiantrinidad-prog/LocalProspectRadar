@@ -81,9 +81,9 @@ export function useSearchRun(runId: number | null) {
     };
   }, [runId, reloadResults]);
 
-  const markSaved = useCallback((ids: string[]) => {
+  const markSaved = useCallback((ids: string[], listId?: number | null) => {
     const set = new Set(ids);
-    setResults((prev) => prev.map((l) => (set.has(l.id) ? { ...l, saved: true } : l)));
+    setResults((prev) => prev.map((l) => (set.has(l.id) ? { ...l, saved: true, saved_list_id: listId ?? l.saved_list_id } : l)));
   }, []);
 
   return { search, results, progress, activity, error, live, markSaved, setSearch };

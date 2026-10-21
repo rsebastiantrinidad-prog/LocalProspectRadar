@@ -97,7 +97,36 @@ export interface FollowUps {
   count: number;
   due: number;
   stale: number;
-  items: { id: string; name: string; status: ProspectStatus; priority: Priority | null; follow_up: FollowUp }[];
+  items: {
+    id: string; name: string; status: ProspectStatus; priority: Priority | null;
+    list_id?: number | null; list_name?: string | null; follow_up: FollowUp;
+  }[];
+}
+
+// Listas (solapas) de Mis prospectos: cada prospecto está en una sola.
+export interface ProspectList {
+  id: number;
+  name: string;
+  description: string | null;
+  position: number;
+  created_at: string;
+  count: number;
+}
+
+// Lo que ya estaba guardado en otra lista y no se mudó (para preguntar si moverlo).
+export interface Elsewhere {
+  id: string;
+  name: string;
+  list_id: number | null;
+  list_name: string | null;
+}
+
+export interface SaveReport {
+  saved: number;
+  list_id: number | null;
+  new: number;
+  moved: number;
+  elsewhere: Elsewhere[];
 }
 
 export interface Lead {
@@ -117,6 +146,9 @@ export interface Lead {
   lead_score: number;
   distance_km: number | null;
   saved?: boolean | null;
+  saved_list_id?: number | null;   // en resultados: en qué lista de Mis prospectos ya está
+  list_id?: number | null;         // en Mis prospectos: su lista
+  list_name?: string | null;
   reputation?: Reputation | null;
   maps_profile?: Record<string, boolean> | null;
   instagram?: InstagramState | null;       // revisado a mano
@@ -487,7 +519,8 @@ export const api = {
   renameSearch: (id: number, label: string) =>
     request<Search>(`/api/searches/${id}`, { method: "PATCH", body: JSON.stringify({ label }) }),
   results: (id: number) => request<Lead[]>(`/api/searches/${id}/results`),
-  saveResults: (id: number, ids: string[]) => request<{ saved: number }>(`/api/searches/${id}/save`, post({ ids })),
+  saveResults: (id: number, ids: string[], list_id?: number | null, move_existing = false) =>
+    request<SaveReport>(`/api/searches/${id}/save`, post({ ids, list_id: list_id ?? null, move_existing })),
   prospects: () => request<Lead[]>("/api/prospects"),
   prospectNotes: (id: string) => request<ProspectNote[]>(`/api/prospects/${encodeURIComponent(id)}/notes`),
   addNote: (id: string, text: string) => request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes`, post({ text })),
@@ -502,15 +535,27 @@ export const api = {
   prospectEvents: (id: string) => request<ProspectEvent[]>(`/api/prospects/${encodeURIComponent(id)}/events`),
   removeProspects: (ids: string[]) => request<{ removed: number }>("/api/prospects/remove", post({ ids })),
   // agrega un negocio puntual a partir del link de su ficha de Maps, sin pasar por una búsqueda
-  importProspect: (url: string) => request<Lead>("/api/prospects/import", post({ url })),
-  prospectsExportUrl: (format: "xlsx" | "csv") => `/api/prospects/export?format=${format}`,
+  importProspect: (url: string, list_id?: number | null, move_existing = false) =>
+    request<Lead>("/api/prospects/import", post({ url, list_id: list_id ?? null, move_existing })),
+  lists: () => request<ProspectList[]>("/api/prospect-lists"),
+  createList: (name: string, description: string) =>
+    request<ProspectList>("/api/prospect-lists", post({ name, description })),
+  updateList: (id: number, body: { name?: string; description?: string }) =>
+    request<ProspectList>(`/api/prospect-lists/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteList: (id: number, opts: { move_to?: number; delete_prospects?: boolean }) =>
+    request<{ moved: number; deleted: number }>(`/api/prospect-lists/${id}?${new URLSearchParams(
+      opts.move_to != null ? { move_to: String(opts.move_to) } : { delete_prospects: String(!!opts.delete_prospects) })}`,
+    { method: "DELETE" }),
+  moveProspects: (ids: string[], list_id: number) => request<{ moved: number }>("/api/prospects/move", post({ ids, list_id })),
+  prospectsExportUrl: (format: "xlsx" | "csv", list_id?: number | null) =>
+    `/api/prospects/export?${new URLSearchParams(list_id != null ? { format, list_id: String(list_id) } : { format })}`,
   exportUrl: (id: number, format: "xlsx" | "csv", ids: string[] = []) =>
     `/api/searches/${id}/export?${new URLSearchParams(ids.length ? { format, ids: ids.join(",") } : { format })}`,
   deepRuns: () => request<DeepRun[]>("/api/sector/deep"),
   deepRun: (id: number) => request<DeepRun>(`/api/sector/deep/${id}`),
   dashboard: () => request<DashboardData>("/api/sector/dashboard"),
-  saveSectorProspects: (lead_ids: string[]) =>
-    request<{ saved: number; new: number; missing: string[] }>("/api/sector/prospects", post({ lead_ids })),
+  saveSectorProspects: (lead_ids: string[], list_id?: number | null, move_existing = false) =>
+    request<SaveReport & { missing: string[] }>("/api/sector/prospects", post({ lead_ids, list_id: list_id ?? null, move_existing })),
   sectorContext: (body: { sources: PublicSource[]; sectors: { sector: string; lat: number | null; lon: number | null }[] }) =>
     request<ContextResponse>("/api/sector/context", post(body)),
   evidence: (body: { lead_ids: string[]; theme?: string | null; problem?: string | null; since?: string | null; max_stars?: number }) =>

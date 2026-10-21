@@ -12,7 +12,7 @@ def saved_prospects(make_client, n=3):
     run = start(client, categories=["peluquerias"])
     wait_finished(client, run["id"])
     ids = [r["id"] for r in client.get(f"/api/searches/{run['id']}/results").json()]
-    assert client.post(f"/api/searches/{run['id']}/save", json={"ids": ids[:2]}).json() == {"saved": 2}
+    assert client.post(f"/api/searches/{run['id']}/save", json={"ids": ids[:2]}).json()["saved"] == 2
     return client, run["id"], ids
 
 
@@ -172,8 +172,9 @@ FAKE_IMPORT = Path(__file__).parent / "fake_import.py"
 
 
 def import_builder(*extra):
-    def builder(url, db_path):
-        return [sys.executable, str(FAKE_IMPORT), url, "--db", str(db_path), *extra]
+    def builder(url, db_path, list_id=None):
+        cmd = [sys.executable, str(FAKE_IMPORT), url, "--db", str(db_path), *extra]
+        return cmd + ["--list-id", str(list_id)] if list_id else cmd
     return builder
 
 
@@ -207,3 +208,59 @@ def test_import_is_blocked_while_a_search_is_running(make_client):
     start(client, categories=["veterinarias"])
     res = client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x"})
     assert res.status_code == 409
+
+
+# --------------------------------------------------------------------------- listas
+
+
+def test_lists_crud_and_moving_prospects(make_client):
+    client, run_id, ids = saved_prospects(make_client)
+    lists = client.get("/api/prospect-lists").json()
+    assert [(l["name"], l["count"]) for l in lists] == [("General", 2)]
+    general = lists[0]["id"]
+
+    assert client.post("/api/prospect-lists", json={"name": "  "}).status_code == 422
+    norte = client.post("/api/prospect-lists", json={"name": "Córdoba Norte", "description": "Ferreterías"})
+    assert norte.status_code == 201
+    norte = norte.json()
+    assert client.post("/api/prospect-lists", json={"name": "córdoba norte"}).status_code == 422
+    assert client.patch(f"/api/prospect-lists/{norte['id']}", json={"description": ""}).json()["description"] is None
+    assert client.patch("/api/prospect-lists/999", json={"name": "x"}).status_code == 404
+
+    # guardar el tercero en Norte; el primero ya estaba en General: no se muda sin pedirlo
+    saved = client.post(f"/api/searches/{run_id}/save", json={"ids": [ids[0], ids[2]], "list_id": norte["id"]}).json()
+    assert saved["new"] == 1 and saved["moved"] == 0 and saved["list_id"] == norte["id"]
+    assert [(e["id"], e["list_name"]) for e in saved["elsewhere"]] == [(ids[0], "General")]
+    saved = client.post(f"/api/searches/{run_id}/save",
+                        json={"ids": [ids[0]], "list_id": norte["id"], "move_existing": True}).json()
+    assert saved["moved"] == 1 and saved["elsewhere"] == []
+    assert client.post(f"/api/searches/{run_id}/save", json={"ids": [ids[0]], "list_id": 999}).status_code == 422
+    results = {r["id"]: r["saved_list_id"] for r in client.get(f"/api/searches/{run_id}/results").json()}
+    assert results == {ids[0]: norte["id"], ids[1]: general, ids[2]: norte["id"]}
+
+    assert {p["id"] for p in client.get("/api/prospects", params={"list_id": norte["id"]}).json()} == {ids[0], ids[2]}
+    assert client.get(f"/api/prospects/{ids[0]}").json()["list_name"] == "Córdoba Norte"
+
+    # mover a mano y borrar la lista llevando sus prospectos a General
+    assert client.post("/api/prospects/move", json={"ids": [ids[2]], "list_id": general}).json() == {"moved": 1}
+    assert client.post("/api/prospects/move", json={"ids": [ids[2]], "list_id": 999}).status_code == 422
+    assert client.delete(f"/api/prospect-lists/{norte['id']}").status_code == 422, "tiene prospectos: hay que decidir"
+    assert client.delete(f"/api/prospect-lists/{norte['id']}", params={"move_to": general}).json() == {"moved": 1, "deleted": 0}
+    assert [(l["name"], l["count"]) for l in client.get("/api/prospect-lists").json()] == [("General", 3)]
+    assert client.delete(f"/api/prospect-lists/{general}").status_code == 422, "la única no se borra"
+    assert client.delete("/api/prospect-lists/999").status_code == 404
+
+
+def test_import_and_sector_save_go_into_the_chosen_list(make_client):
+    client = make_client(import_command_builder=import_builder())
+    norte = client.post("/api/prospect-lists", json={"name": "Norte"}).json()["id"]
+    general = client.get("/api/prospect-lists").json()[0]["id"]
+    assert client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x", "list_id": 999}).status_code == 422
+    created = client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x", "list_id": norte}).json()
+    assert created["list_id"] == norte and created["list_name"] == "Norte"
+    # pegarlo de nuevo eligiendo otra lista no lo muda... salvo que se pida
+    again = client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x", "list_id": general}).json()
+    assert again["list_id"] == norte
+    moved = client.post("/api/prospects/import",
+                        json={"url": "https://maps.app.goo.gl/x", "list_id": general, "move_existing": True}).json()
+    assert moved["list_id"] == general

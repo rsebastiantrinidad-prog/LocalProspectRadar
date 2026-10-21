@@ -9,15 +9,16 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
-ImportCommandBuilder = Callable[[str, Path], list[str]]
+ImportCommandBuilder = Callable[[str, Path, Optional[int]], list[str]]  # (link, base, lista)
 
 _RESULT_PREFIX = "RESULTADO "
 
 
-def default_import_command(url: str, db_path: Path) -> list[str]:
-    return [sys.executable, "-m", "gmaps_scraper.main", "import-url", url, "--db", str(db_path)]
+def default_import_command(url: str, db_path: Path, list_id: Optional[int] = None) -> list[str]:
+    cmd = [sys.executable, "-m", "gmaps_scraper.main", "import-url", url, "--db", str(db_path)]
+    return cmd + ["--list-id", str(list_id)] if list_id else cmd
 
 
 class PlaceImportError(Exception):

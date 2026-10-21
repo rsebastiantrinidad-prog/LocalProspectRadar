@@ -231,7 +231,7 @@ export function App() {
   const [collapsed, toggleCollapsed] = useCollapsed();
   let content: ReactNode;
   if (route.page === "sector") content = <DeepPage runId={route.runId} sub={route.sub ?? null} go={go} />;
-  else if (route.page === "prospectos") content = <ProspectsPage go={go} onlyFollowUps={route.sub === "seguimiento"} />;
+  else if (route.page === "prospectos") content = <ProspectsPage go={go} onlyFollowUps={route.sub === "seguimiento"} listId={route.runId} />;
   else if (route.page === "busquedas") content = route.runId != null ? <SearchRunPage runId={route.runId} go={go} /> : <SearchesPage go={go} />;
   else content = <SearchPage go={go} />;
   return (

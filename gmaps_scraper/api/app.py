@@ -22,6 +22,12 @@ from gmaps_scraper.proc import CommandBuilder, default_command
 from gmaps_scraper.api.schemas import (
     IdsIn,
     ImportPlaceIn,
+    ListDeletedOut,
+    MoveIn,
+    ProspectListIn,
+    ProspectListOut,
+    ProspectListUpdateIn,
+    SaveIn,
     LeadOut,
     LogFileOut,
     LogTailOut,
@@ -367,13 +373,18 @@ def create_app(
         return _filter_rows(rows, min_score, only_no_web, category, saved, min_negative_ratio)
 
     @app.post("/api/searches/{run_id}/save", response_model=SavedOut, tags=["búsquedas"])
-    def save_results(run_id: int, body: IdsIn) -> SavedOut:
-        """Copia los resultados elegidos a Mis prospectos."""
+    def save_results(run_id: int, body: SaveIn) -> SavedOut:
+        """Copia los resultados elegidos a una lista de Mis prospectos (sin lista = la primera). Los que ya estaban
+        en otra lista no se mudan salvo `move_existing`: vuelven en `elsewhere` para preguntar."""
         with open_db() as db:
             require_run(db, run_id)
-            n = db.save_results(run_id, body.ids)
-        log.info("Guardados %d resultados de la búsqueda #%d", n, run_id)
-        return SavedOut(saved=n)
+            try:
+                report = db.save_results_report(run_id, body.ids, body.list_id, body.move_existing)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        log.info("Guardados %d resultados de la búsqueda #%d en la lista %s", report["saved"], run_id, report["list_id"])
+        return SavedOut(saved=report["saved"], list_id=report["list_id"], new=len(report["new"]),
+                        moved=len(report["moved"]), elsewhere=report["elsewhere"])
 
     @app.get("/api/searches/{run_id}/export", tags=["búsquedas"])
     def export_results(
@@ -428,11 +439,17 @@ def create_app(
         sus datos (sin tocar su estado ni sus notas)."""
         if runner.active is not None or deep_runner.busy:
             raise HTTPException(409, "Hay una búsqueda o un análisis del sector en curso. Esperá a que termine.")
+        if body.list_id is not None:
+            with open_db() as db:
+                if db.get_list(body.list_id) is None:
+                    raise HTTPException(422, "No existe esa lista")
         try:
-            result = await run_import(import_command_builder(body.url, db_path), timeout_s=import_timeout_s)
+            result = await run_import(import_command_builder(body.url, db_path, body.list_id), timeout_s=import_timeout_s)
         except PlaceImportError as exc:
             raise HTTPException(422, str(exc)) from exc
         with open_db() as db:
+            if body.move_existing and body.list_id is not None:
+                db.move_to_list([result["id"]], body.list_id)
             prospect = db.get_prospect(result["id"])
         if prospect is None:
             raise HTTPException(500, "Se agregó pero no se pudo leer de nuevo. Revisá Mis prospectos.")
@@ -444,9 +461,59 @@ def create_app(
         only_no_web: bool = False,
         category: Optional[str] = None,
         limit: Optional[int] = Query(None, ge=1),
+        list_id: Optional[int] = Query(None, description="Solo los de esta lista."),
     ) -> list[dict]:
         with open_db() as db:
-            return db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category, limit=limit)
+            return db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category, limit=limit,
+                                  list_id=list_id)
+
+    @app.post("/api/prospects/move", tags=["prospectos"])
+    def move_prospects(body: MoveIn) -> dict:
+        """Pasa prospectos a otra lista con todo lo suyo (estado, notas, seguimiento); queda en su historial."""
+        with open_db() as db:
+            try:
+                return {"moved": db.move_to_list(body.ids, body.list_id)}
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+    # ------------------------------------------------------------------ listas (solapas de Mis prospectos)
+
+    @app.get("/api/prospect-lists", response_model=list[ProspectListOut], tags=["prospectos"])
+    def prospect_lists() -> list[dict]:
+        """Las listas de Mis prospectos, en orden, con cuántos tiene cada una."""
+        with open_db() as db:
+            return db.lists()
+
+    @app.post("/api/prospect-lists", response_model=ProspectListOut, status_code=201, tags=["prospectos"])
+    def create_prospect_list(body: ProspectListIn) -> dict:
+        with open_db() as db:
+            try:
+                return db.create_list(body.name, body.description)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+    @app.patch("/api/prospect-lists/{list_id}", response_model=ProspectListOut, tags=["prospectos"])
+    def update_prospect_list(list_id: int, body: ProspectListUpdateIn) -> dict:
+        with open_db() as db:
+            try:
+                updated = db.update_list(list_id, name=body.name, description=body.description)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "No existe esa lista")
+        return updated
+
+    @app.delete("/api/prospect-lists/{list_id}", response_model=ListDeletedOut, tags=["prospectos"])
+    def delete_prospect_list(list_id: int, move_to: Optional[int] = None, delete_prospects: bool = False) -> dict:
+        """Borra una lista. Si tiene prospectos: `move_to` (a qué lista pasan) o `delete_prospects=true` (se borran
+        con ella, irreversible). La única lista que queda no se puede borrar."""
+        with open_db() as db:
+            try:
+                return db.delete_list(list_id, move_to=move_to, delete_prospects=delete_prospects)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
 
     @app.patch("/api/prospects/{lead_id}", response_model=LeadOut, tags=["prospectos"])
     def update_prospect(lead_id: str, body: ProspectUpdateIn) -> dict:
@@ -523,9 +590,10 @@ def create_app(
         min_score: int = Query(0, ge=0, le=100),
         only_no_web: bool = False,
         category: Optional[str] = None,
+        list_id: Optional[int] = None,
     ) -> Response:
         with open_db() as db:
-            rows = db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category)
+            rows = db.query_leads(min_score=min_score, no_website_only=only_no_web, category=category, list_id=list_id)
         return _download(leads_to_bytes(rows, format), format, "prospectos")
 
     # va después de /export y /follow-ups: si no, "export" se tomaría como un id

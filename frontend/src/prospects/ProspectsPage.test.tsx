@@ -234,7 +234,7 @@ describe("Mis prospectos", () => {
     fail = null;
     await user.click(within(dialog).getByRole("button", { name: "Agregar" }));
     expect(calls.filter((c) => c.method === "POST" && c.path === "/api/prospects/import").at(-1)?.body)
-      .toEqual({ url: "https://maps.app.goo.gl/roto" });
+      .toEqual({ url: "https://maps.app.goo.gl/roto", list_id: null, move_existing: false });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Agregar prospecto" })).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Abrir Estudio Pérez y Asociados" })).toBeInTheDocument();
     expect(await screen.findByRole("dialog", { name: "Prospecto: Estudio Pérez y Asociados" })).toBeInTheDocument();

@@ -7,6 +7,7 @@ import { SortableHead, useSort, type Column } from "../components/sortable";
 import { Alert, Spinner } from "../components/ui";
 import { capitalize, date, monthYear, num, plural } from "../format";
 import { Stars } from "../deep/labels";
+import { ListPicker, pickList, rememberList, useLists } from "../prospects/lists";
 import { WEB, WEB_ORDER } from "../search/web";
 import { ChartCard, Donut, Heatmap, HBars, IndexChart, ORDINAL, Scatter, TrendChart, VIZ } from "./charts";
 import {
@@ -296,6 +297,9 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const { lists } = useLists();
+  const [target, setTarget] = useState<number | null>(null);
+  const listId = target ?? pickList(lists);
 
   useEffect(() => {
     api.dashboard().then(setData).catch((e) => setError(errorText(e)));
@@ -372,12 +376,14 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
     setSaving(true);
     setSaveMsg(null);
     try {
-      const r = await api.saveSectorProspects(selected);
+      const r = await api.saveSectorProspects(selected, listId);
+      rememberList(r.list_id ?? listId);
+      const where = lists?.find((l) => l.id === (r.list_id ?? listId))?.name;
       const done = new Set(selected.filter((id) => !r.missing.includes(id)));
       setData((d) => d && { ...d, businesses: d.businesses.map((b) => (done.has(b.id) ? { ...b, saved: true } : b)) });
       setChecked(new Set());
       const lost = r.missing.length ? ` ${plural(r.missing.length, "negocio no tiene", "negocios no tienen")} datos de Maps y no se guardó.` : "";
-      setSaveMsg({ kind: "info", text: `${plural(r.saved, "negocio guardado", "negocios guardados")} en Mis prospectos.${lost}` });
+      setSaveMsg({ kind: "info", text: `${plural(r.saved, "negocio guardado", "negocios guardados")} en Mis prospectos${where ? `, en «${where}»` : ""}.${lost}` });
     } catch (e) {
       setSaveMsg({ kind: "error", text: errorText(e) });
     } finally {
@@ -534,9 +540,14 @@ export function SectorDashboard({ onNew }: { onNew: () => void }) {
                 <h2>Negocios</h2>
                 <p>Los negocios del recorte con sus dolores. Marcá los que quieras trabajar y guardalos en Mis prospectos; tocá un negocio para ver sus citas.</p>
               </div>
+              <div className="row" style={{ gap: 8 }}>
+              {lists && lists.length > 0 && (
+                <ListPicker id="sector-list" label="Lista donde guardar" lists={lists} value={listId} onChange={setTarget} />
+              )}
               <button className="btn btn-primary btn-sm" disabled={!selected.length || saving} onClick={saveSelected}>
                 {saving ? "Guardando…" : `Guardar en Mis prospectos${selected.length ? ` (${selected.length})` : ""}`}
               </button>
+              </div>
             </div>
             {saveMsg && (
               <Alert kind={saveMsg.kind}>
