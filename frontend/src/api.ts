@@ -501,6 +501,8 @@ export const api = {
   followUps: () => request<FollowUps>("/api/prospects/follow-ups"),
   prospectEvents: (id: string) => request<ProspectEvent[]>(`/api/prospects/${encodeURIComponent(id)}/events`),
   removeProspects: (ids: string[]) => request<{ removed: number }>("/api/prospects/remove", post({ ids })),
+  // agrega un negocio puntual a partir del link de su ficha de Maps, sin pasar por una búsqueda
+  importProspect: (url: string) => request<Lead>("/api/prospects/import", post({ url })),
   prospectsExportUrl: (format: "xlsx" | "csv") => `/api/prospects/export?format=${format}`,
   exportUrl: (id: number, format: "xlsx" | "csv", ids: string[] = []) =>
     `/api/searches/${id}/export?${new URLSearchParams(ids.length ? { format, ids: ids.join(",") } : { format })}`,

@@ -277,6 +277,18 @@ class LeadOut(BaseModel):
 ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rechazado", "freezado"]
 
 
+class ImportPlaceIn(BaseModel):
+    url: str = Field(..., min_length=10, description="Link de la ficha de Maps (el que copia 'Compartir').")
+
+    @field_validator("url")
+    @classmethod
+    def _looks_like_a_link(cls, v: str) -> str:
+        v = v.strip()
+        if not v.startswith("http"):
+            raise ValueError("Pegá el link completo de la ficha de Maps (empieza con https://).")
+        return v
+
+
 class ProspectUpdateIn(BaseModel):
     status: Optional[ProspectStatus] = None
     note: Optional[str] = Field(None, max_length=4000, description="Si viene con texto, se suma al historial de notas.")

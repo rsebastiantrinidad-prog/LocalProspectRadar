@@ -3,7 +3,7 @@ import pytest
 
 import gmaps_scraper.core.extractor as extractor
 from gmaps_scraper.api.schemas import SearchIn
-from gmaps_scraper.core.extractor import Card, collect_new_cards, parse_card_reviews
+from gmaps_scraper.core.extractor import Card, RawPlace, collect_new_cards, parse_card_reviews
 from gmaps_scraper.zone import RatingRange, ReviewRange
 
 
@@ -87,3 +87,54 @@ def test_search_sends_the_rating_range_and_validates_it():
         SearchIn(categories=["ferreterias"], zone=zone, min_rating=4.5, max_rating=3.5)
     with pytest.raises(ValueError):
         SearchIn(categories=["ferreterias"], zone=zone, max_rating=6)
+
+
+# ---------------------------------------------------------------------------- agregar un negocio puntual
+
+
+def test_import_single_place_follows_the_redirect_to_one_ficha(monkeypatch):
+    """Lo normal: el link es de una ficha, Maps redirige directo ahí (sin lista)."""
+    class FakePage:
+        url = "https://www.google.com/maps/place/Estudio+Perez/@-31.4,-64.2,17z/data=!4m7"
+
+    place = RawPlace(name="Estudio Pérez", maps_url=FakePage.url)
+    monkeypatch.setattr(extractor, "open_search", lambda page, url: "place")
+    monkeypatch.setattr(extractor, "_parse_current_detail", lambda page, maps_url, fallback: place)
+    attached = []
+    monkeypatch.setattr(extractor, "_attach_reputation", lambda page, p: attached.append(p))
+    got = extractor.import_single_place(FakePage(), "https://maps.app.goo.gl/x", with_reputation=True)
+    assert got is place
+    assert attached == [place]
+
+
+def test_import_single_place_without_reputation_does_not_attach_it(monkeypatch):
+    class FakePage:
+        url = "https://www.google.com/maps/place/Estudio+Perez/@-31.4,-64.2,17z"
+
+    place = RawPlace(name="Estudio Pérez", maps_url="x")
+    monkeypatch.setattr(extractor, "open_search", lambda page, url: "place")
+    monkeypatch.setattr(extractor, "_parse_current_detail", lambda page, maps_url, fallback: place)
+    monkeypatch.setattr(extractor, "_attach_reputation", lambda page, p: (_ for _ in ()).throw(AssertionError("no debería llamarse")))
+    assert extractor.import_single_place(FakePage(), "x", with_reputation=False) is place
+
+
+def test_import_single_place_with_a_search_link_takes_the_first_card(monkeypatch):
+    """Si el link resuelve a una lista (no a una ficha única), se toma el primer resultado."""
+    card = Card(name="Estudio Pérez", href="https://maps/place/1")
+    monkeypatch.setattr(extractor, "open_search", lambda page, url: "feed")
+    monkeypatch.setattr(extractor, "collect_new_cards", lambda page, want, is_known, *a, **k: [card] if want == 1 else [])
+    opened = []
+    place = RawPlace(name=card.name, maps_url=card.href)
+    monkeypatch.setattr(extractor, "open_card", lambda page, c, with_rep: (opened.append((c, with_rep)), place)[1])
+    got = extractor.import_single_place(None, "https://maps/search/estudio+perez", with_reputation=True)
+    assert got is place
+    assert opened == [(card, True)]
+
+
+def test_import_single_place_returns_none_when_empty_or_no_cards(monkeypatch):
+    monkeypatch.setattr(extractor, "open_search", lambda page, url: "empty")
+    assert extractor.import_single_place(None, "x") is None
+
+    monkeypatch.setattr(extractor, "open_search", lambda page, url: "feed")
+    monkeypatch.setattr(extractor, "collect_new_cards", lambda *a, **k: [])
+    assert extractor.import_single_place(None, "x") is None

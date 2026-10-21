@@ -115,3 +115,22 @@ def test_the_old_single_note_becomes_the_first_entry_of_the_history(tmp_path):
     conn = sqlite3.connect(path)
     assert conn.execute("SELECT COUNT(*) FROM prospect_status WHERE note IS NOT NULL").fetchone()[0] == 0
     conn.close()
+
+
+def test_add_manual_saves_a_lead_outside_any_search_and_keeps_its_history_on_update(tmp_path):
+    with LeadDatabase(tmp_path / "leads.db") as db:
+        a = lead("a", WebsiteType.NONE, 90, "ferreterias")
+        existed = db.add_manual(a, "Agregado a mano desde un link de Maps")
+        assert existed is False
+        events = db.prospect_events("a")
+        assert events[0]["status"] == "pendiente" and "Agregado a mano" in events[0]["detail"]
+        assert db.get_prospect("a")["status"] == "pendiente"
+
+        db.update_prospect("a", status="contactado", note="Lo llamé")
+        updated = lead("a", WebsiteType.CUSTOM_DOMAIN, 95, "ferreterias")  # se "agrega" de nuevo (datos nuevos)
+        existed_again = db.add_manual(updated, "Agregado a mano desde un link de Maps")
+        assert existed_again is True
+        prospect = db.get_prospect("a")
+        assert prospect["website_type"] == "custom_domain"  # los datos se actualizaron
+        assert prospect["status"] == "contactado"  # el estado y las notas no se reinician
+        assert prospect["notes_count"] == 1

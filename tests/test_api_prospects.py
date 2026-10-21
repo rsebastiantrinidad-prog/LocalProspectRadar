@@ -1,4 +1,6 @@
 import io
+import sys
+from pathlib import Path
 
 import pandas as pd
 
@@ -162,3 +164,46 @@ def test_get_one_prospect_does_not_shadow_export_or_follow_ups(make_client):
     assert client.get("/api/prospects/no-existe").status_code == 404
     assert client.get("/api/prospects/export").status_code == 200
     assert client.get("/api/prospects/follow-ups").json()["count"] == 0
+
+
+# --------------------------------------------------------------------------- agregar un negocio puntual
+
+FAKE_IMPORT = Path(__file__).parent / "fake_import.py"
+
+
+def import_builder(*extra):
+    def builder(url, db_path):
+        return [sys.executable, str(FAKE_IMPORT), url, "--db", str(db_path), *extra]
+    return builder
+
+
+def test_import_a_place_by_its_maps_link_adds_it_to_prospects(make_client):
+    client = make_client(import_command_builder=import_builder())
+    assert client.post("/api/prospects/import", json={"url": "no es un link"}).status_code == 422
+
+    created = client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x"})
+    assert created.status_code == 201
+    body = created.json()
+    assert body["id"] == "import-1" and body["name"] == "Estudio Pérez y Asociados"
+    assert body["status"] == "pendiente"
+    assert any("Agregado a mano" in e["detail"] for e in client.get("/api/prospects/import-1/events").json())
+    assert any(p["id"] == "import-1" for p in client.get("/api/prospects").json())
+
+    # pegarlo de nuevo actualiza sus datos sin tocar el estado ni perder el historial
+    client.patch("/api/prospects/import-1", json={"status": "contactado"})
+    again = client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x"})
+    assert again.json()["status"] == "contactado"
+
+
+def test_import_surfaces_the_scraper_s_own_error_message(make_client):
+    client = make_client(import_command_builder=import_builder("--fail"))
+    res = client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x"})
+    assert res.status_code == 422
+    assert "Probá pegando el link" in res.json()["detail"]
+
+
+def test_import_is_blocked_while_a_search_is_running(make_client):
+    client = make_client(import_command_builder=import_builder(), delay=2.0)
+    start(client, categories=["veterinarias"])
+    res = client.post("/api/prospects/import", json={"url": "https://maps.app.goo.gl/x"})
+    assert res.status_code == 409

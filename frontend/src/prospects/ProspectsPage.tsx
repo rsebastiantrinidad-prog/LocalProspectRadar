@@ -5,6 +5,7 @@ import type { Go } from "../App";
 import { Alert, Spinner } from "../components/ui";
 import { num, pct, plural } from "../format";
 import { WEB } from "../search/web";
+import { AddProspectDialog } from "./AddProspectDialog";
 import { addDays, allTags, dayText, FollowUpBadge, notifyFollowUps, PRIORITIES, PRIORITY_ORDER, PriorityChip, priorityRank } from "./followup";
 import { ProspectDrawer } from "./ProspectDrawer";
 import { removeWarning } from "./remove";
@@ -68,6 +69,7 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
   useEffect(() => setFollowUps(onlyFollowUps), [onlyFollowUps]); // desde el aviso del menú
   const [openId, setOpenId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<ProspectStatus | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
 
   useEffect(() => {
     api.prospects().then(setLeads).catch((e) => setError(errorText(e)));
@@ -130,6 +132,13 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
     }
   }, []);
 
+  // lo agrega (o actualiza, si ya estaba) y abre su ficha para revisarlo en el momento
+  const addProspect = useCallback((lead: Lead) => {
+    setLeads((prev) => (prev?.some((l) => l.id === lead.id) ? prev.map((l) => (l.id === lead.id ? lead : l)) : [lead, ...(prev ?? [])]));
+    setAddOpen(false);
+    setOpenId(lead.id);
+  }, []);
+
   const onDrop = (status: ProspectStatus) => (e: DragEvent) => {
     e.preventDefault();
     setDragOver(null);
@@ -147,6 +156,7 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
           <p>Seguí cada negocio que elegiste: arrastrá la tarjeta a otra columna a medida que avanza la conversación.</p>
         </div>
         <div className="row">
+          <button className="btn btn-primary btn-sm" onClick={() => setAddOpen(true)}>Agregar prospecto</button>
           <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("xlsx")} download>Exportar a Excel</a>
           <a className="btn btn-ghost btn-sm" href={api.prospectsExportUrl("csv")} download>CSV</a>
         </div>
@@ -168,8 +178,11 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
 
       {leads == null ? <Spinner label="Cargando prospectos…" /> : leads.length === 0 ? (
         <div className="card empty">
-          <p>Todavía no guardaste prospectos. Abrí una búsqueda, marcá los negocios que te interesan y tocá "Guardar en Mis prospectos".</p>
-          <button className="btn btn-primary" onClick={() => go("busquedas")}>Ver búsquedas</button>
+          <p>Todavía no guardaste prospectos. Abrí una búsqueda, marcá los negocios que te interesan y tocá "Guardar en Mis prospectos", o agregá uno puntual con su link de Maps.</p>
+          <div className="row" style={{ justifyContent: "center" }}>
+            <button className="btn btn-primary" onClick={() => go("busquedas")}>Ver búsquedas</button>
+            <button className="btn btn-ghost" onClick={() => setAddOpen(true)}>Agregar prospecto</button>
+          </div>
         </div>
       ) : (
         <>
@@ -233,6 +246,7 @@ export function ProspectsPage({ go, onlyFollowUps = false }: { go: Go; onlyFollo
         <ProspectDrawer lead={open} onClose={() => setOpenId(null)} onMove={move} onSaved={replace} tagSuggestions={tags}
           onRemoved={(id) => { setLeads((prev) => prev?.filter((l) => l.id !== id) ?? prev); setOpenId(null); }} />
       )}
+      {addOpen && <AddProspectDialog onClose={() => setAddOpen(false)} onAdded={addProspect} />}
     </div>
   );
 }

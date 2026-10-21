@@ -16,10 +16,12 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from gmaps_scraper.api.deep import DeepRunner, load_sector_rows, register_deep_routes
+from gmaps_scraper.api.import_runner import ImportCommandBuilder, PlaceImportError, default_import_command, run_import
 from gmaps_scraper.api.runner import SearchRunner
 from gmaps_scraper.proc import CommandBuilder, default_command
 from gmaps_scraper.api.schemas import (
     IdsIn,
+    ImportPlaceIn,
     LeadOut,
     LogFileOut,
     LogTailOut,
@@ -113,6 +115,8 @@ def create_app(
     log_dir: Path | str = LOG_DIR,
     frontend_dir: Path | str = FRONTEND_DIST,
     command_builder: CommandBuilder = default_command,
+    import_command_builder: ImportCommandBuilder = default_import_command,
+    import_timeout_s: float = 90.0,
     configure_logging: bool = True,
     stop_grace_s: float = 30.0,
     poll_s: float = 0.4,
@@ -416,6 +420,23 @@ def create_app(
                          open_leads=open_db, public=public)
 
     # ------------------------------------------------------------------ prospectos
+
+    @app.post("/api/prospects/import", response_model=LeadOut, status_code=201, tags=["prospectos"])
+    async def import_prospect(body: ImportPlaceIn) -> dict:
+        """Agrega un negocio puntual a Mis prospectos a partir del link de su ficha de Maps, sin pasar por
+        una búsqueda: para el que identificás vos por fuera del radar. Si ya estaba guardado, actualiza
+        sus datos (sin tocar su estado ni sus notas)."""
+        if runner.active is not None or deep_runner.busy:
+            raise HTTPException(409, "Hay una búsqueda o un análisis del sector en curso. Esperá a que termine.")
+        try:
+            result = await run_import(import_command_builder(body.url, db_path), timeout_s=import_timeout_s)
+        except PlaceImportError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        with open_db() as db:
+            prospect = db.get_prospect(result["id"])
+        if prospect is None:
+            raise HTTPException(500, "Se agregó pero no se pudo leer de nuevo. Revisá Mis prospectos.")
+        return prospect
 
     @app.get("/api/prospects", response_model=list[LeadOut], tags=["prospectos"])
     def list_prospects(

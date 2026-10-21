@@ -196,6 +196,50 @@ describe("Mis prospectos", () => {
     expect(screen.getByRole("button", { name: "Abrir Veterinaria Sol" })).toBeInTheDocument();
   });
 
+  it("agregar prospecto: pega un link de Maps, se valida, se agrega (o avisa si no se pudo) y abre su ficha", async () => {
+    const user = userEvent.setup();
+    const imported = prospect("import-1", "Estudio Pérez y Asociados", { query_category: "agregado a mano", rating: 4.6, reviews_count: 12 });
+    let fail: string | null = null;
+    const calls = mockApi({
+      ...base,
+      "GET /api/prospects": () => ({ json: [SOL] }),
+      "GET /api/prospects/import-1": () => ({ json: imported }),
+      "GET /api/prospects/import-1/notes": () => ({ json: [] }),
+      "GET /api/prospects/import-1/events": () => ({ json: [] }),
+      "POST /api/prospects/import": () => fail
+        ? { status: fail === "409" ? 409 : 422, json: { detail: fail === "409" ? "Hay una búsqueda o un análisis del sector en curso. Esperá a que termine." : "No se pudo leer esa ficha de Maps." } }
+        : { status: 201, json: imported },
+    });
+    render(<App />);
+    await screen.findByRole("button", { name: "Abrir Veterinaria Sol" });
+
+    await user.click(screen.getByRole("button", { name: "Agregar prospecto" }));
+    const dialog = screen.getByRole("dialog", { name: "Agregar prospecto" });
+    const input = within(dialog).getByLabelText("Link de Maps");
+    expect(within(dialog).getByRole("button", { name: "Agregar" })).toBeDisabled(); // vacío, no deja mandar
+
+    // si falla (ficha no leída), el diálogo sigue abierto con el motivo
+    fail = "422";
+    await user.type(input, "https://maps.app.goo.gl/roto");
+    await user.click(within(dialog).getByRole("button", { name: "Agregar" }));
+    expect(await within(dialog).findByText("No se pudo leer esa ficha de Maps.")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Agregar prospecto" })).toBeInTheDocument();
+
+    // si hay una búsqueda en curso, el mismo mecanismo muestra ese motivo
+    fail = "409";
+    await user.click(within(dialog).getByRole("button", { name: "Agregar" }));
+    expect(await within(dialog).findByText(/Esperá a que termine/)).toBeInTheDocument();
+
+    // con éxito, se cierra, aparece en el tablero y se abre su ficha para revisarlo
+    fail = null;
+    await user.click(within(dialog).getByRole("button", { name: "Agregar" }));
+    expect(calls.filter((c) => c.method === "POST" && c.path === "/api/prospects/import").at(-1)?.body)
+      .toEqual({ url: "https://maps.app.goo.gl/roto" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Agregar prospecto" })).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Abrir Estudio Pérez y Asociados" })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "Prospecto: Estudio Pérez y Asociados" })).toBeInTheDocument();
+  });
+
   it("seguimiento: prioridad, tags y fecha de volver a contactar; aviso y filtro de los que piden seguimiento", async () => {
     const user = userEvent.setup();
     const due = prospect("c", "Óptica Centro", { follow_up: { kind: "due", date: "2026-10-19", days_late: 0 }, tags: [] });

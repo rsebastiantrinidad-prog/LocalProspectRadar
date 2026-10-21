@@ -1,0 +1,13 @@
+{
+  "name": "Local Prospect Radar",
+  "short_name": "Prospect Radar",
+  "description": "Radar de oportunidades para prospectar negocios locales",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a1020",
+  "theme_color": "#0a1020",
+  "orientation": "any",
+  "icons": [
+    { "src": "/isotipo.png", "sizes": "650x650", "type": "image/png", "purpose": "any" }
+  ]
+}

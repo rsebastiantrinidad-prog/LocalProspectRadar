@@ -519,3 +519,24 @@ def scrape_search(
         if place:
             yield place
         _pause(page)
+
+
+def import_single_place(page: Page, url: str, with_reputation: bool = True) -> Optional[RawPlace]:
+    """Agrega un negocio puntual a partir de su link de Maps, sin pasar por una búsqueda: el que identifica
+    el usuario por fuera del radar (una recomendación, por ejemplo) y pega el link de su ficha.
+
+    Acepta tanto el link de una ficha (lo normal: Maps redirige directo ahí) como uno de búsqueda que
+    resuelva a una lista (se toma el primer resultado)."""
+    kind = open_search(page, url)
+    if kind == "empty":
+        log.info("Esa ficha no se pudo leer: %s", url)
+        return None
+    if kind == "feed":  # el link no era de una ficha única: se toma el primer resultado de la lista
+        cards = collect_new_cards(page, 1, lambda _href: False)
+        if not cards:
+            return None
+        return open_card(page, cards[0], with_reputation)
+    place = _parse_current_detail(page, page.url, "")  # Maps ya redirigió a la ficha
+    if with_reputation:
+        _attach_reputation(page, place)
+    return place

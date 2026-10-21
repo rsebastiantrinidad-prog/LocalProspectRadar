@@ -1,6 +1,7 @@
 """CLI: scrapear Google Maps, exportar leads calificados y ver estadísticas."""
 from __future__ import annotations
 
+import json
 import logging
 import math
 from pathlib import Path
@@ -279,6 +280,36 @@ def scrape(
     log.info("Resumen: búsqueda #%s, %d resultados, %d duplicados", run_id, saved, skipped)
     destino = "guardados en Mis prospectos" if save_all else "para revisar (no se guardaron en Mis prospectos)"
     typer.echo(f"Listo: búsqueda #{run_id} con {saved} resultados {destino}, {skipped} duplicados descartados.")
+
+
+@app.command("import-url")
+def import_url(
+    url: str = typer.Argument(..., help="Link de la ficha de Maps del negocio (el que copia 'Compartir')."),
+    reputation: bool = typer.Option(
+        True, "--reputation/--no-reputation", help="Leer también su reputación (histograma, temas, reseñas visibles)."
+    ),
+    headless: bool = typer.Option(True, "--headless/--show-browser", help="Ocultar o mostrar el navegador."),
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", help="Ruta de la base SQLite."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Agrega un negocio puntual a Mis prospectos a partir del link de su ficha de Maps, sin pasar por una
+    búsqueda: para el que identificás vos por fuera del radar (una recomendación, por ejemplo)."""
+    from gmaps_scraper.core.browser import launch_browser
+    from gmaps_scraper.core.extractor import import_single_place
+
+    log_path = setup_logging(verbose)
+    log.info("Log detallado en %s", log_path)
+    with LeadDatabase(db_path) as db, launch_browser(headless=headless) as page:
+        place = import_single_place(page, url, with_reputation=reputation)
+        if place is None:
+            log.error("No se pudo leer esa ficha de Maps: %s", url)
+            typer.echo("No se pudo leer esa ficha de Maps. Probá pegando el link que copia 'Compartir' desde la ficha.", err=True)
+            raise typer.Exit(code=1)
+        lead = build_lead(place, "agregado a mano")
+        existed = db.add_manual(lead, "Agregado a mano desde un link de Maps")
+    log.info("%s: %s", "Actualizado" if existed else "Agregado", lead.name)
+    # línea aparte para que la API la distinga del resto del log (no hay progreso que seguir: es un solo negocio)
+    print("RESULTADO " + json.dumps({"id": lead.id, "name": lead.name, "existed": existed}, ensure_ascii=False), flush=True)
 
 
 @app.command()

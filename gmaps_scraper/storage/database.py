@@ -649,6 +649,14 @@ class LeadDatabase:
             self.conn.executemany("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)", new)
         return len(data)
 
+    def add_manual(self, lead: LeadRecord, detail: str = "Agregado a mano") -> bool:
+        """Agrega (o actualiza) un prospecto por fuera de una búsqueda, por ejemplo desde un link de Maps
+        pegado a mano. Devuelve True si ya estaba guardado (se actualizan sus datos; no se reinicia su
+        estado ni sus notas)."""
+        existed = lead.id in self.saved_ids()
+        self.save_rows([_lead_row(lead)], detail)
+        return existed
+
     def delete_run(self, run_id: int) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM run_results WHERE run_id = ?", (run_id,))
