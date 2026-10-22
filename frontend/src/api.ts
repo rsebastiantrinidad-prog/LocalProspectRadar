@@ -103,6 +103,20 @@ export interface FollowUps {
   }[];
 }
 
+// Una columna del tablero. Cada lista tiene las suyas; `key` es lo que se guarda como estado y no cambia aunque
+// se la renombre. La de entrada (`entry`) es donde caen los nuevos; las abiertas (`open`) piden seguimiento.
+export interface BoardStage {
+  id: number | null;
+  key: string;
+  label: string;
+  color: string;
+  help: string | null;
+  position: number;
+  open: boolean;
+  entry: boolean;
+  count: number;
+}
+
 // Listas (solapas) de Mis prospectos: cada prospecto está en una sola.
 export interface ProspectList {
   id: number;
@@ -111,6 +125,7 @@ export interface ProspectList {
   position: number;
   created_at: string;
   count: number;
+  stages?: BoardStage[];           // sus columnas, en orden
 }
 
 // Lo que ya estaba guardado en otra lista y no se mudó (para preguntar si moverlo).
@@ -155,6 +170,7 @@ export interface Lead {
   prospect_score?: ProspectScore | null;
   // solo en Mis prospectos
   status?: ProspectStatus;
+  status_label?: string | null;    // el nombre de esa columna en su lista
   note?: string | null;            // la última nota
   note_at?: string | null;         // cuándo se escribió (o editó) la última nota
   notes_count?: number;
@@ -165,7 +181,9 @@ export interface Lead {
   follow_up?: FollowUp | null;
 }
 
-export type ProspectStatus = "pendiente" | "contactado" | "propuesta" | "cerrado" | "rechazado" | "freezado";
+// La clave de una columna de la lista del prospecto (las de siempre: pendiente, contactado, propuesta, cerrado,
+// rechazado, freezado; más las que agregues).
+export type ProspectStatus = string;
 
 export interface ProspectEvent {
   status: ProspectStatus;
@@ -547,6 +565,16 @@ export const api = {
       opts.move_to != null ? { move_to: String(opts.move_to) } : { delete_prospects: String(!!opts.delete_prospects) })}`,
     { method: "DELETE" }),
   moveProspects: (ids: string[], list_id: number) => request<{ moved: number }>("/api/prospects/move", post({ ids, list_id })),
+  // columnas del tablero de una lista: cada cambio devuelve la lista con sus columnas
+  createStage: (listId: number, body: { label: string; color?: string; open?: boolean }) =>
+    request<ProspectList>(`/api/prospect-lists/${listId}/stages`, post(body)),
+  updateStage: (listId: number, stageId: number, body: { label?: string; color?: string; open?: boolean }) =>
+    request<ProspectList>(`/api/prospect-lists/${listId}/stages/${stageId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  reorderStages: (listId: number, ids: number[]) =>
+    request<ProspectList>(`/api/prospect-lists/${listId}/stages/order`, { method: "PUT", body: JSON.stringify({ ids }) }),
+  deleteStage: (listId: number, stageId: number, moveTo?: number | null) =>
+    request<{ moved: number }>(`/api/prospect-lists/${listId}/stages/${stageId}${moveTo != null ? `?move_to=${moveTo}` : ""}`,
+      { method: "DELETE" }),
   prospectsExportUrl: (format: "xlsx" | "csv", list_id?: number | null) =>
     `/api/prospects/export?${new URLSearchParams(list_id != null ? { format, list_id: String(list_id) } : { format })}`,
   exportUrl: (id: number, format: "xlsx" | "csv", ids: string[] = []) =>

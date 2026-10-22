@@ -9,7 +9,7 @@ import { notifyLists } from "./lists";
 import { MessageDialog } from "./MessageDialog";
 import { removeWarning } from "./remove";
 import { ScoreSection } from "./score";
-import { daysSince, STATUS_BY_KEY, STATUSES } from "./statuses";
+import { daysSince, entryOf, stageInfo, stagesOf } from "./statuses";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -124,7 +124,9 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
   const [savingMeta, setSavingMeta] = useState(false);
   const [messageOpen, setMessageOpen] = useState(false);
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
-  const status = lead.status ?? "pendiente";
+  const stages = stagesOf(lists.find((l) => l.id === lead.list_id)); // las columnas de su lista
+  const status = lead.status ?? entryOf(stages).key;
+  const missing = !stages.some((s) => s.key === status); // un estado cuya columna ya no está en la lista
 
   useEffect(() => {
     setDraft("");
@@ -271,7 +273,8 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
             <label htmlFor="p-status">Estado</label>
             <select id="p-status" className="select" value={status}
               onChange={(e) => onMove(lead.id, e.target.value as ProspectStatus).catch((err) => setMessage({ kind: "error", text: errorText(err) }))}>
-              {STATUSES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+              {missing && <option value={status}>{stageInfo(status, stages).label}</option>}
+              {stages.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
             </select>
             {lead.status_updated_at && <span className="hint">En esta columna {daysSince(lead.status_updated_at)}.</span>}
           </div>
@@ -282,7 +285,7 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
               <select id="p-list" className="select" value={lead.list_id ?? ""} onChange={(e) => moveToList(Number(e.target.value))}>
                 {lists.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
               </select>
-              <span className="hint">Se mueve con su estado, notas y seguimiento.</span>
+              <span className="hint">Se mueve con sus notas y seguimiento. Si esa lista no tiene su columna, queda en la de entrada.</span>
             </div>
           )}
 
@@ -314,8 +317,8 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
               <ol className="timeline">
                 {events.map((ev, i) => (
                   <li key={`${ev.at}-${i}`}>
-                    <i style={{ background: STATUS_BY_KEY[ev.status]?.color }} />
-                    <span><strong>{STATUS_BY_KEY[ev.status]?.label ?? ev.status}</strong> · <span className="faint">{dateTime(ev.at)}</span></span>
+                    <i style={{ background: stageInfo(ev.status, stages).color }} />
+                    <span><strong>{stageInfo(ev.status, stages).label}</strong> · <span className="faint">{dateTime(ev.at)}</span></span>
                     {ev.detail && !ev.detail.startsWith("Antes:") && <span className="small muted">{ev.detail}</span>}
                   </li>
                 ))}

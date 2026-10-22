@@ -268,7 +268,8 @@ class LeadOut(BaseModel):
     list_id: Optional[int] = Field(None, description="Solo en Mis prospectos: su lista.")
     list_name: Optional[str] = None
     reputation: Optional[ReputationOut] = None
-    status: Optional[str] = Field(None, description="Solo en Mis prospectos: columna del tablero.")
+    status: Optional[str] = Field(None, description="Solo en Mis prospectos: clave de la columna del tablero.")
+    status_label: Optional[str] = Field(None, description="Solo en Mis prospectos: nombre de esa columna en su lista.")
     status_updated_at: Optional[str] = Field(None, description="Desde cuándo está en esa columna.")
     note: Optional[str] = Field(None, description="La última nota.")
     note_at: Optional[str] = Field(None, description="Cuándo se escribió (o editó) la última nota.")
@@ -277,9 +278,6 @@ class LeadOut(BaseModel):
     tags: Optional[list[str]] = Field(None, description="Solo en Mis prospectos.")
     next_contact: Optional[str] = Field(None, description="Solo en Mis prospectos: cuándo volver a contactarlo (AAAA-MM-DD).")
     follow_up: Optional[FollowUpOut] = Field(None, description="Solo en Mis prospectos: si pide seguimiento hoy.")
-
-
-ProspectStatus = Literal["pendiente", "contactado", "propuesta", "cerrado", "rechazado", "freezado"]
 
 
 class ImportPlaceIn(BaseModel):
@@ -297,7 +295,7 @@ class ImportPlaceIn(BaseModel):
 
 
 class ProspectUpdateIn(BaseModel):
-    status: Optional[ProspectStatus] = None
+    status: Optional[str] = Field(None, max_length=40, description="Clave de una columna de la lista del prospecto.")
     note: Optional[str] = Field(None, max_length=4000, description="Si viene con texto, se suma al historial de notas.")
     instagram: Optional[Literal["activo", "poco_activo", "no_tiene", ""]] = Field(
         None, description="Lo que se vio en su Instagram. Vacío = sin revisar; sin el campo, no cambia.")
@@ -355,6 +353,18 @@ class SavedOut(BaseModel):
     elsewhere: list[ElsewhereOut] = Field(default_factory=list, description="Ya estaban en otra lista y no se mudaron.")
 
 
+class StageOut(BaseModel):
+    id: Optional[int] = None
+    key: str = Field(..., description="Lo que se guarda como estado del prospecto. No cambia aunque se renombre.")
+    label: str
+    color: str
+    help: Optional[str] = None
+    position: int = 0
+    open: bool = Field(True, description="Abierta: sus prospectos piden seguimiento. Cerrada: ya hay una decisión.")
+    entry: bool = Field(False, description="La de entrada: ahí caen los nuevos. Una por lista, no se borra.")
+    count: int = 0
+
+
 class ProspectListOut(BaseModel):
     id: int
     name: str
@@ -362,6 +372,7 @@ class ProspectListOut(BaseModel):
     position: int = 0
     created_at: str
     count: int = 0
+    stages: list[StageOut] = Field(default_factory=list, description="Las columnas de su tablero, en orden.")
 
 
 class ProspectListIn(BaseModel):
@@ -376,6 +387,29 @@ class ProspectListUpdateIn(BaseModel):
 
 class MoveIn(IdsIn):
     list_id: int
+
+
+_COLOR = r"^#[0-9a-fA-F]{6}$"
+
+
+class StageIn(BaseModel):
+    label: str = Field(..., max_length=30)
+    color: Optional[str] = Field(None, pattern=_COLOR, description="Vacío = el primero libre de la paleta.")
+    open: bool = True
+
+
+class StageUpdateIn(BaseModel):
+    label: Optional[str] = Field(None, max_length=30)
+    color: Optional[str] = Field(None, pattern=_COLOR)
+    open: Optional[bool] = None
+
+
+class StageOrderIn(BaseModel):
+    ids: list[int] = Field(min_length=1, description="Todas las columnas de la lista, en el orden nuevo.")
+
+
+class StageDeletedOut(BaseModel):
+    moved: int
 
 
 class ListDeletedOut(BaseModel):

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
 
-import { api, type Lead, type Priority, type ProspectList, type ProspectStatus, type Quadrant } from "../api";
+import { api, type Lead, type Priority, type ProspectList, type ProspectStatus, type Quadrant, type BoardStage } from "../api";
 import type { Go } from "../App";
 import { Alert, Spinner } from "../components/ui";
 import { num, pct, plural } from "../format";
@@ -11,20 +11,22 @@ import { DeleteListDialog, ListDialog, rememberList, useLists } from "./lists";
 import { ProspectDrawer } from "./ProspectDrawer";
 import { removeWarning } from "./remove";
 import { QUADRANT_ORDER, QUADRANTS, QuadrantChip } from "./score";
-import { daysSince, STATUSES } from "./statuses";
+import { ColumnsDialog, useCollapsed } from "./stages";
+import { daysSince, entryOf, mergedStages, STATUSES, stagesOf } from "./statuses";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function Card({ lead, listName, onOpen, onRemove, onDragStart }: {
-  lead: Lead; listName?: string | null; onOpen: () => void; onRemove: () => void; onDragStart: (e: DragEvent) => void;
+function Card({ lead, listName, onOpen, onRemove, onDragStart, onDragEnd }: {
+  lead: Lead; listName?: string | null; onOpen: () => void; onRemove: () => void;
+  onDragStart: (e: DragEvent) => void; onDragEnd: () => void;
 }) {
   const rep = lead.reputation;
   const since = daysSince(lead.status_updated_at);
   return (
     <div className="kanban-card-wrap">
-    <button className="kanban-card" draggable onDragStart={onDragStart} onClick={onOpen} aria-label={`Abrir ${lead.name}`}>
+    <button className="kanban-card" draggable onDragStart={onDragStart} onDragEnd={onDragEnd} onClick={onOpen} aria-label={`Abrir ${lead.name}`}>
       <span className="kanban-card-title">{lead.name}</span>
       {listName && <span className="list-tag" title="Lista">{listName}</span>}
       <span className="small faint">{lead.detected_category ?? lead.query_category}</span>
@@ -78,6 +80,8 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
   const [addOpen, setAddOpen] = useState(false);
   const [editing, setEditing] = useState<ProspectList | "new" | null>(null);
   const [deleting, setDeleting] = useState<ProspectList | null>(null);
+  const [columnsOpen, setColumnsOpen] = useState(false);
+  const [dragging, setDragging] = useState<Lead | null>(null);
   const { lists } = useLists();
   const active = listId != null ? lists?.find((l) => l.id === listId) ?? null : null;
   useEffect(() => rememberList(active?.id), [active?.id]); // al guardar se propone la última lista que miraste
@@ -88,6 +92,18 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
   useEffect(reloadLeads, [reloadLeads]);
 
   const listNames = useMemo(() => new Map((lists ?? []).map((l) => [l.id, l.name])), [lists]);
+  // las columnas de la solapa: las de la lista abierta; en "Todas", las de todas las listas unidas
+  const columns = useMemo(() => (active ? stagesOf(active) : mergedStages(lists)), [active, lists]);
+  const { collapsed, toggle } = useCollapsed(active ? String(active.id) : "all");
+  const stagesByList = useMemo(() => new Map((lists ?? []).map((l) => [l.id, stagesOf(l)])), [lists]);
+  // si la lista del prospecto tiene esa columna (en "Todas" se ven columnas de otras listas)
+  const fits = useCallback((lead: Lead, key: ProspectStatus) =>
+    (stagesByList.get(lead.list_id ?? -1) ?? STATUSES).some((s) => s.key === key), [stagesByList]);
+  const columnOf = useMemo(() => {
+    const keys = new Set(columns.map((c) => c.key));
+    const entry = entryOf(columns).key;
+    return (l: Lead) => (l.status && keys.has(l.status) ? l.status : entry); // un estado que ya no está: a la de entrada
+  }, [columns]);
   const countByList = useMemo(() => {
     const c = new Map<number, number>();
     for (const l of leads ?? []) if (l.list_id != null) c.set(l.list_id, (c.get(l.list_id) ?? 0) + 1);
@@ -111,6 +127,11 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
         || (b.prospect_score?.priority ?? -1) - (a.prospect_score?.priority ?? -1));
   }, [inList, text, category, quadrant, priority, tag, followUps]);
   const tags = useMemo(() => allTags(leads ?? []), [leads]); // sugerencias de todas las listas
+  const stageCounts = useMemo(() => {
+    const c = new Map<string, number>();
+    for (const l of inList) c.set(columnOf(l), (c.get(columnOf(l)) ?? 0) + 1);
+    return c;
+  }, [inList, columnOf]);
   const pending = useMemo(() => {
     const items = inList.filter((l) => l.follow_up);
     return { total: items.length, due: items.filter((l) => l.follow_up!.kind === "due").length };
@@ -160,11 +181,17 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
     setOpenId(lead.id);
   }, []);
 
-  const onDrop = (status: ProspectStatus) => (e: DragEvent) => {
+  const onDrop = (col: BoardStage) => (e: DragEvent) => {
     e.preventDefault();
     setDragOver(null);
-    const id = e.dataTransfer.getData("text/plain");
-    if (id) move(id, status).catch(() => undefined);
+    setDragging(null);
+    const lead = leads?.find((l) => l.id === e.dataTransfer.getData("text/plain"));
+    if (!lead) return;
+    if (!fits(lead, col.key)) {
+      setError(`«${lead.name}» está en la lista «${listNames.get(lead.list_id ?? -1) ?? "?"}», que no tiene la columna «${col.label}».`);
+      return;
+    }
+    move(lead.id, col.key).catch(() => undefined);
   };
 
   const open = leads?.find((l) => l.id === openId) ?? null;
@@ -200,6 +227,8 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
       {active && (
         <div className="list-head">
           <span className={`small ${active.description ? "muted" : "faint"}`}>{active.description ?? "Sin descripción."}</span>
+          <button className="btn btn-ghost btn-sm" onClick={() => setColumnsOpen(true)}
+            title="Ordenar, renombrar, agregar o borrar las columnas de esta lista">Columnas</button>
           <button className="btn btn-ghost btn-sm" onClick={() => setEditing(active)}>Editar lista</button>
         </div>
       )}
@@ -265,26 +294,37 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
             <span className="small muted">{num(shown.length)} de {num(inList.length)} prospectos</span>
           </div>
 
-          <div className="kanban">
-            {STATUSES.map((col) => {
-              const cards = shown.filter((l) => (l.status ?? "pendiente") === col.key);
+          <div className="kanban" style={{ gridTemplateColumns: columns.map((c) => (collapsed.has(c.key) ? "44px" : "minmax(150px, 1fr)")).join(" ") }}>
+            {columns.map((col) => {
+              const cards = shown.filter((l) => columnOf(l) === col.key);
+              const folded = collapsed.has(col.key);
+              const blocked = dragging != null && !fits(dragging, col.key); // la lista de esa tarjeta no tiene esta columna
               return (
-                <section key={col.key} className={`kanban-col${dragOver === col.key ? " drop" : ""}`} aria-label={col.label}
-                  onDragOver={(e) => { e.preventDefault(); setDragOver(col.key); }}
+                <section key={col.key} aria-label={col.label}
+                  className={`kanban-col${folded ? " folded" : ""}${dragOver === col.key ? " drop" : ""}${blocked ? " blocked" : ""}`}
+                  onDragOver={(e) => { if (blocked) return; e.preventDefault(); setDragOver(col.key); }}
                   onDragLeave={() => setDragOver((d) => (d === col.key ? null : d))}
-                  onDrop={onDrop(col.key)}>
-                  <header className="kanban-col-head" style={{ borderTopColor: col.color }} title={col.help}>
-                    <span>{col.label}</span>
+                  onDrop={onDrop(col)}>
+                  <header className="kanban-col-head" style={{ borderTopColor: col.color }} title={col.help ?? undefined}
+                    onClick={folded ? () => toggle(col.key) : undefined}>
+                    <button type="button" className="kanban-fold" aria-expanded={!folded}
+                      aria-label={folded ? `Mostrar la columna ${col.label}` : `Colapsar la columna ${col.label}`}
+                      title={folded ? "Mostrar" : "Colapsar (sigue recibiendo tarjetas)"}
+                      onClick={(e) => { e.stopPropagation(); toggle(col.key); }}>{folded ? "›" : "‹"}</button>
+                    <span className="kanban-col-title">{col.label}</span>
                     <span className="kanban-count">{cards.length}</span>
                   </header>
-                  <div className="kanban-cards">
-                    {cards.map((l) => (
-                      <Card key={l.id} lead={l} listName={!active && (lists?.length ?? 0) > 1 ? listNames.get(l.list_id ?? -1) : null}
-                        onOpen={() => setOpenId(l.id)} onRemove={() => remove(l)}
-                        onDragStart={(e) => { e.dataTransfer.setData("text/plain", l.id); e.dataTransfer.effectAllowed = "move"; }} />
-                    ))}
-                    {cards.length === 0 && <span className="kanban-empty">Arrastrá acá</span>}
-                  </div>
+                  {!folded && (
+                    <div className="kanban-cards">
+                      {cards.map((l) => (
+                        <Card key={l.id} lead={l} listName={!active && (lists?.length ?? 0) > 1 ? listNames.get(l.list_id ?? -1) : null}
+                          onOpen={() => setOpenId(l.id)} onRemove={() => remove(l)}
+                          onDragStart={(e) => { e.dataTransfer.setData("text/plain", l.id); e.dataTransfer.effectAllowed = "move"; setDragging(l); }}
+                          onDragEnd={() => { setDragging(null); setDragOver(null); }} />
+                      ))}
+                      {cards.length === 0 && <span className="kanban-empty">Arrastrá acá</span>}
+                    </div>
+                  )}
                 </section>
               );
             })}
@@ -305,6 +345,10 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
         <ListDialog list={editing === "new" ? undefined : editing} onClose={() => setEditing(null)}
           onSaved={(l) => { const created = editing === "new"; setEditing(null); if (created) go("prospectos", l.id); }}
           onDelete={editing !== "new" ? () => { setDeleting(editing); setEditing(null); } : undefined} />
+      )}
+      {columnsOpen && active && (
+        <ColumnsDialog list={active} counts={stageCounts} onClose={() => setColumnsOpen(false)}
+          onChanged={() => { reloadLeads(); notifyFollowUps(); }} />
       )}
       {deleting && (
         <DeleteListDialog list={deleting} lists={lists ?? []} count={countByList.get(deleting.id) ?? 0}

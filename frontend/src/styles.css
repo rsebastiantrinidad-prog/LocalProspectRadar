@@ -439,6 +439,40 @@ details[open] > summary { margin-bottom: 10px; }
 }
 .kanban-count { background: var(--surface-3); color: var(--muted); border-radius: 999px; padding: 0 8px; font-size: 12px; font-family: var(--font); }
 .kanban-cards { display: flex; flex-direction: column; gap: 8px; padding: 0 10px 10px; flex: 1; }
+.kanban-col-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kanban-fold {
+  border: 0; background: transparent; color: var(--faint); cursor: pointer; font-size: 15px; line-height: 1;
+  width: 20px; height: 20px; border-radius: 5px; padding: 0; flex: none;
+}
+.kanban-fold:hover, .kanban-fold:focus-visible { background: var(--surface-3); color: var(--text); }
+/* columna colapsada: una franja angosta con el nombre de costado; sigue recibiendo tarjetas */
+.kanban-col.folded { min-height: 220px; }
+.kanban-col.folded .kanban-col-head {
+  flex-direction: column; justify-content: flex-start; padding: 8px 4px; height: 100%; cursor: pointer; gap: 10px;
+}
+.kanban-col.folded .kanban-col-title { writing-mode: vertical-rl; white-space: nowrap; overflow: visible; }
+.kanban-col.blocked { opacity: 0.4; }
+
+/* panel de columnas de una lista */
+.stage-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.stage-row { display: flex; flex-direction: column; gap: 6px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; }
+.stage-line { display: flex; align-items: center; gap: 8px; }
+.stage-arrows { display: flex; gap: 2px; }
+.btn-xs { padding: 2px 7px; font-size: 12px; }
+.input-sm { padding: 5px 8px; font-size: 13px; }
+.stage-label { flex: 1; min-width: 0; }
+.stage-color { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--border-strong); cursor: pointer; flex: none; padding: 0; }
+.stage-count { width: 22px; text-align: right; }
+.stage-end { width: 64px; flex: none; display: flex; justify-content: flex-end; }
+.stage-entry { font-size: 11px; }
+.stage-delete:hover { color: var(--red); background: var(--red-soft); }
+.stage-palette { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 2px 62px; }
+.stage-swatch { width: 20px; height: 20px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
+.stage-swatch.selected { border-color: var(--text); }
+.stage-confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0 2px 62px; }
+.stage-add { gap: 8px; }
+.stage-add .input { flex: 1; }
+.stage-legend { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .kanban-card-wrap { position: relative; }
 .kanban-card-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 .tag { font-size: 11px; color: var(--blue); background: var(--blue-soft); border-radius: 4px; padding: 0 6px; }

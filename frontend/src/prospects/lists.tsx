@@ -62,7 +62,7 @@ export function useLists() {
   return { lists, error, reload };
 }
 
-function useEscape(onClose: () => void, disabled = false) {
+export function useEscape(onClose: () => void, disabled = false) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => !disabled && e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
@@ -111,7 +111,10 @@ export function ListDialog({ list, onClose, onSaved, onDelete }: {
         <div className="modal-header">
           <div className="stack" style={{ gap: 2 }}>
             <h2>{title}</h2>
-            <span className="small muted">Por ejemplo, una zona o un rubro: "Córdoba Norte", "Estudios jurídicos".</span>
+            <span className="small muted">
+              Por ejemplo, una zona o un rubro: "Córdoba Norte", "Estudios jurídicos".
+              {!list && " Arranca con las columnas de siempre; después las cambiás desde «Columnas»."}
+            </span>
           </div>
           <span className="spacer" />
           <button className="btn btn-ghost" onClick={onClose} disabled={saving} aria-label="Cerrar">✕</button>
@@ -203,7 +206,7 @@ export function DeleteListDialog({ list, lists, count, onClose, onDeleted }: {
                     onChange={(e) => setMoveTo(Number(e.target.value))}>
                     {others.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
                   </select>
-                  <span className="faint"> (con su estado, notas e historial)</span>
+                  <span className="faint"> (con sus notas e historial; si esa lista no tiene su columna, quedan en la de entrada)</span>
                 </span>
               </label>
               <label className="check small quote-option">

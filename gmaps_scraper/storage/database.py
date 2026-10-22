@@ -9,18 +9,23 @@
 - `prospect_meta`: lo que se le asigna a mano a cada prospecto: prioridad, tags y cuándo volver a contactarlo.
 - `prospect_lists`: las listas (solapas) de Mis prospectos. Cada prospecto está en una sola (`leads.list_id`);
   al pasar a listas, los que ya existían quedaron en "General" (antes se hace una copia de la base).
+- `prospect_stages`: las columnas del tablero de cada lista (nombre, color, orden, abierta o cerrada). El estado
+  de un prospecto es la clave de una columna de su lista; las listas que ya existían recibieron las seis de
+  siempre, con las mismas claves (antes se hace una copia de la base).
 """
 from __future__ import annotations
 
 import io
 import json
+import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Optional, Union
 
 from gmaps_scraper.models import LeadRecord, Reputation, SampleReview, WebsiteType
-from gmaps_scraper.pipeline.follow_up import PRIORITIES, clean_date, clean_tags, follow_up
+from gmaps_scraper.pipeline.follow_up import OPEN_STATUSES, PRIORITIES, clean_date, clean_tags, follow_up
 from gmaps_scraper.pipeline.prospect_score import INSTAGRAM_STATES, score_prospect
 
 # Quejas leídas por negocio (del análisis profundo): {id: {"analyzed", "solvable", "info", "replied"}}.
@@ -119,6 +124,23 @@ CREATE TABLE IF NOT EXISTS prospect_lists (
     created_at  TEXT NOT NULL
 );
 
+-- Columnas del tablero, propias de cada lista. `key` es lo que se guarda en prospect_status.status y no cambia
+-- nunca (renombrar cambia solo `label`). Una por lista es la de entrada (`entry`): ahí están los prospectos sin
+-- estado guardado (los nuevos) y no se borra. Las abiertas (`open`) piden seguimiento; las cerradas ya tienen una
+-- decisión.
+CREATE TABLE IF NOT EXISTS prospect_stages (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    list_id  INTEGER NOT NULL,
+    key      TEXT NOT NULL,
+    label    TEXT NOT NULL,
+    color    TEXT NOT NULL,
+    help     TEXT,                            -- para qué es (las de siempre); se borra si se la renombra
+    position INTEGER NOT NULL DEFAULT 0,
+    open     INTEGER NOT NULL DEFAULT 1,
+    entry    INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (list_id, key)
+);
+
 -- Lo que se le asigna a mano a cada prospecto (mismo id que leads).
 CREATE TABLE IF NOT EXISTS prospect_meta (
     id           TEXT PRIMARY KEY,
@@ -145,11 +167,47 @@ CREATE TABLE IF NOT EXISTS reputation (
 """
 
 NO_WEBSITE_TYPES = (WebsiteType.NONE, WebsiteType.SOCIAL_MEDIA, WebsiteType.AGGREGATOR)
-# Columnas del tablero de Mis prospectos, en orden.
-PROSPECT_STATUSES = ("pendiente", "contactado", "propuesta", "cerrado", "rechazado", "freezado")
+# Columnas con las que arranca cada lista, en orden (la primera es la de entrada): clave, nombre, color, para qué es.
+DEFAULT_STAGES = (
+    ("pendiente", "Pendiente", "#93a1b8", "Guardado, todavía sin contactar"),
+    ("contactado", "Contactado", "#6b9cff", "Ya hubo un primer contacto"),
+    ("propuesta", "Propuesta enviada", "#f5c04a", "Tiene una propuesta o presupuesto"),
+    ("cerrado", "Cerrado", "#22c7be", "Aceptó: es cliente"),
+    ("rechazado", "Rechazado", "#f26b6b", "No le interesó"),
+    ("freezado", "Freezado", "#9ad7ff", "En pausa: retomar más adelante"),
+)
+PROSPECT_STATUSES = tuple(s[0] for s in DEFAULT_STAGES)
+_DEFAULT_LABELS = {key: label for key, label, *_ in DEFAULT_STAGES}
+# Colores que van tomando las columnas nuevas (el primero que la lista no use).
+STAGE_COLORS = ("#b48cff", "#ff9f5a", "#6fd38b", "#ff7fc0", "#e6d36a", "#5fc8e8",
+                "#93a1b8", "#6b9cff", "#f5c04a", "#22c7be", "#f26b6b", "#9ad7ff")
+MAX_STAGES = 12
+MAX_STAGE_LABEL = 30
 # Resultados de una búsqueda sin sitio propio (sin web, solo redes o agregador): lo que se prospecta.
 _NO_WEB_COUNT = ("COALESCE(SUM(CASE WHEN rr.website_type IN ("
                  + ", ".join(f"'{t.value}'" for t in NO_WEBSITE_TYPES) + ") THEN 1 ELSE 0 END), 0) AS no_web_count")
+
+
+def _default_stages(list_id: Optional[int]) -> list[dict]:
+    """Las columnas de siempre, como si estuvieran guardadas (para una lista que todavía no tiene las suyas)."""
+    return [{"id": None, "list_id": list_id, "key": key, "label": label, "color": color, "help": help_,
+             "position": i, "open": key in OPEN_STATUSES, "entry": i == 0}
+            for i, (key, label, color, help_) in enumerate(DEFAULT_STAGES)]
+
+
+def _entry_stage(stages: list[dict]) -> dict:
+    """La columna de entrada: donde están los prospectos sin estado guardado."""
+    return next((s for s in stages if s["entry"]), stages[0])
+
+
+def _stage_key(label: str, taken: set[str]) -> str:
+    """Clave para una columna nueva: su nombre sin tildes ni símbolos, sin repetir otra de la misma lista."""
+    base = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode().lower()
+    base = re.sub(r"[^a-z0-9]+", "_", base).strip("_")[:24] or "columna"
+    key, n = base, 2
+    while key in taken:
+        key, n = f"{base}_{n}", n + 1
+    return key
 
 
 def _now() -> str:
@@ -195,21 +253,30 @@ class LeadDatabase:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), timeout=15)
         self.conn.row_factory = sqlite3.Row
-        self._backup_before_lists()
+        self._backup_before_migrations()
         self.conn.executescript(SCHEMA)
         self._add_missing_columns()
         self._migrate_notes()
         self._migrate_lists()
+        self._migrate_stages()
 
-    def _backup_before_lists(self) -> Optional[Path]:
-        """La primera vez que una base con prospectos se abre con listas, antes de tocarla se guarda una copia
-        entera al lado (leads_backup_<fecha>_antes_de_listas.db)."""
+    def _backup_before_migrations(self) -> Optional[Path]:
+        """La primera vez que una base con prospectos se abre con un cambio de estructura, antes de tocarla se
+        guarda una copia entera al lado: leads_backup_<fecha>_antes_de_listas.db (o _antes_de_columnas.db, si ya
+        tenía listas). Una sola copia aunque falten los dos cambios."""
         if str(self.path) == ":memory:":
             return None
         have = {r[1] for r in self.conn.execute("PRAGMA table_info(leads)")}
-        if not have or "list_id" in have or self.conn.execute("SELECT 1 FROM leads LIMIT 1").fetchone() is None:
+        if not have or self.conn.execute("SELECT 1 FROM leads LIMIT 1").fetchone() is None:
             return None
-        target = self.path.with_name(f"{self.path.stem}_backup_{datetime.now():%Y%m%d_%H%M%S}_antes_de_listas.db")
+        tables = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "list_id" not in have:
+            change = "listas"
+        elif "prospect_stages" not in tables:
+            change = "columnas"
+        else:
+            return None
+        target = self.path.with_name(f"{self.path.stem}_backup_{datetime.now():%Y%m%d_%H%M%S}_antes_de_{change}.db")
         copy = sqlite3.connect(str(target))
         try:
             self.conn.backup(copy)
@@ -236,6 +303,23 @@ class LeadDatabase:
             "UPDATE leads SET list_id = ? WHERE list_id IS NULL OR list_id NOT IN (SELECT id FROM prospect_lists)",
             (self.default_list_id(),))
         self.conn.commit()
+
+    def _migrate_stages(self) -> None:
+        """Cada lista sin columnas recibe las de siempre, con las mismas claves: nadie cambia de columna.
+        Se puede correr las veces que sea."""
+        missing = [r[0] for r in self.conn.execute(
+            "SELECT id FROM prospect_lists WHERE id NOT IN (SELECT list_id FROM prospect_stages)")]
+        if missing:
+            with self.conn:
+                for list_id in missing:
+                    self._seed_stages(list_id)
+
+    def _seed_stages(self, list_id: int) -> None:
+        self.conn.executemany(
+            """INSERT OR IGNORE INTO prospect_stages (list_id, key, label, color, help, position, open, entry)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [(list_id, s["key"], s["label"], s["color"], s["help"], s["position"], int(s["open"]), int(s["entry"]))
+             for s in _default_stages(list_id)])
 
     def _add_missing_columns(self) -> None:
         for table in ("leads", "run_results"):
@@ -337,9 +421,9 @@ class LeadDatabase:
     # ------------------------------------------------------------------ Seguimiento de prospectos
 
     def _attach_status(self, rows: list[dict]) -> list[dict]:
-        """Agrega `status` y `status_updated_at` (sin fila = pendiente), la última nota con su fecha
-        (`note`, `note_at`, `notes_count`), lo asignado a mano (`priority`, `tags`, `next_contact`) y el aviso
-        de seguimiento (`follow_up`) a cada prospecto."""
+        """Agrega `status`, `status_label` y `status_updated_at` (sin fila = la columna de entrada de su lista), la
+        última nota con su fecha (`note`, `note_at`, `notes_count`), lo asignado a mano (`priority`, `tags`,
+        `next_contact`) y el aviso de seguimiento (`follow_up`, solo en columnas abiertas) a cada prospecto."""
         ids = [r["id"] for r in rows]
         found: dict[str, sqlite3.Row] = {}
         notes: dict[str, sqlite3.Row] = {}
@@ -353,9 +437,10 @@ class LeadDatabase:
                 f"""SELECT n.id, n.text, COALESCE(n.updated_at, n.created_at) AS at, c.total
                     FROM prospect_notes n JOIN (SELECT id, MAX(seq) AS last, COUNT(*) AS total FROM prospect_notes
                                                 WHERE id IN ({marks}) GROUP BY id) c ON c.id = n.id AND c.last = n.seq""", chunk)})
+        stage_map = self._stage_map()
         for r in rows:
             st, note = found.get(r["id"]), notes.get(r["id"])
-            r["status"] = st["status"] if st else PROSPECT_STATUSES[0]
+            r["status"] = st["status"] if st else _entry_stage(self._stages_of(r.get("list_id"), stage_map))["key"]
             r["status_updated_at"] = st["updated_at"] if st else None
             r["note"] = note["text"] if note else None
             r["note_at"] = note["at"] if note else None
@@ -367,7 +452,11 @@ class LeadDatabase:
         now = self.clock()
         names = {r["id"]: r["name"] for r in self.conn.execute("SELECT id, name FROM prospect_lists")}
         for r in rows:
-            r["follow_up"] = follow_up(r["status"], r["status_updated_at"], r["note_at"], r["next_contact"], now)
+            stage = next((s for s in self._stages_of(r.get("list_id"), stage_map) if s["key"] == r["status"]), None)
+            r["status_label"] = stage["label"] if stage else _DEFAULT_LABELS.get(r["status"], r["status"])
+            r["follow_up"] = follow_up(r["status"], r["status_updated_at"], r["note_at"], r["next_contact"], now,
+                                       is_open=stage["open"] if stage else None,
+                                       is_entry=stage["entry"] if stage else None)
             if "list_id" in r:
                 r["list_name"] = names.get(r["list_id"])
         return rows
@@ -416,11 +505,23 @@ class LeadDatabase:
         return int(row[0]) if row else 0
 
     def lists(self) -> list[dict]:
-        """Las listas en orden, con cuántos prospectos tiene cada una."""
-        return [dict(r) for r in self.conn.execute(
+        """Las listas en orden, con cuántos prospectos tiene cada una y sus columnas (con cuántos hay en cada una)."""
+        lists = [dict(r) for r in self.conn.execute(
             """SELECT l.id, l.name, l.description, l.position, l.created_at, COUNT(p.id) AS count
                FROM prospect_lists l LEFT JOIN leads p ON p.list_id = l.id
                GROUP BY l.id ORDER BY l.position, l.id""")]
+        counts = [tuple(r) for r in self.conn.execute(
+            """SELECT l.list_id, s.status, COUNT(*) FROM leads l LEFT JOIN prospect_status s ON s.id = l.id
+               GROUP BY l.list_id, s.status""")]
+        stage_map = self._stage_map()
+        for current in lists:
+            stages = [dict(s, count=0) for s in self._stages_of(current["id"], stage_map)]
+            by_key = {s["key"]: s for s in stages}
+            for list_id, status, n in counts:
+                if list_id == current["id"]:  # sin estado (o con uno que la lista no tiene): se ven en la de entrada
+                    (by_key.get(status) or _entry_stage(stages))["count"] += n
+            current["stages"] = stages
+        return lists
 
     def get_list(self, list_id: int) -> Optional[dict]:
         return next((l for l in self.lists() if l["id"] == list_id), None)
@@ -445,6 +546,7 @@ class LeadDatabase:
             cur = self.conn.execute(
                 "INSERT INTO prospect_lists (name, description, position, created_at) VALUES (?, ?, ?, ?)",
                 (name, description, position, _now()))
+            self._seed_stages(int(cur.lastrowid))
         return self.get_list(int(cur.lastrowid))
 
     def update_list(self, list_id: int, name: Optional[str] = None, description: Optional[str] = None) -> Optional[dict]:
@@ -460,30 +562,50 @@ class LeadDatabase:
         return self.get_list(list_id)
 
     def move_to_list(self, ids: Iterable[str], list_id: int, reason: str = "") -> int:
-        """Pasa prospectos a otra lista con todo lo suyo (estado, notas, seguimiento). Queda en su historial."""
+        """Pasa prospectos a otra lista con todo lo suyo (estado, notas, seguimiento). Queda en su historial.
+        Siguen en su columna si la lista nueva la tiene (o tiene una que se llama igual); si no, quedan en la de
+        entrada de esa lista."""
         target = self.get_list(list_id)
         if target is None:
             raise ValueError("No existe esa lista")
         names = {l["id"]: l["name"] for l in self.lists()}
+        stage_map = self._stage_map()
+        dest = self._stages_of(list_id, stage_map)
+        dest_by_key = {s["key"]: s for s in dest}
+        dest_by_label = {s["label"].casefold(): s for s in dest}
         ids = list(dict.fromkeys(ids))
         rows: list[dict] = []
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             rows += [dict(r) for r in self.conn.execute(
-                f"""SELECT l.id, l.list_id, COALESCE(s.status, ?) AS status FROM leads l
-                    LEFT JOIN prospect_status s ON s.id = l.id
-                    WHERE l.id IN ({', '.join('?' for _ in chunk)})""", [PROSPECT_STATUSES[0], *chunk])]
+                f"""SELECT l.id, l.list_id, s.status FROM leads l LEFT JOIN prospect_status s ON s.id = l.id
+                    WHERE l.id IN ({', '.join('?' for _ in chunk)})""", chunk)]
         moving = [r for r in rows if r["list_id"] != list_id]
         if not moving:
             return 0
         now = _now()
+        statuses, events = [], []
+        for r in moving:
+            source = self._stages_of(r["list_id"], stage_map)
+            old_key = r["status"] or _entry_stage(source)["key"]
+            old = next((s for s in source if s["key"] == old_key), None)
+            old_label = old["label"] if old else _DEFAULT_LABELS.get(old_key, old_key)
+            new = dest_by_key.get(old_key) or dest_by_label.get(old_label.casefold())
+            detail = f"Movido de la lista «{names.get(r['list_id'], '?')}» a «{target['name']}»{reason}"
+            if new is None:
+                new = _entry_stage(dest)
+                detail += f": esa lista no tiene «{old_label}», quedó en «{new['label']}»"
+            elif new["key"] != old_key:
+                detail += f", a su columna «{new['label']}»"
+            if (r["status"] is not None and new["key"] != r["status"]) or (r["status"] is None and not new["entry"]):
+                statuses.append((r["id"], new["key"], now))
+            events.append((r["id"], new["key"], detail, now))
         with self.conn:
             self.conn.executemany("UPDATE leads SET list_id = ? WHERE id = ?", [(list_id, r["id"]) for r in moving])
             self.conn.executemany(
-                "INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)",
-                [(r["id"], r["status"],
-                  f"Movido de la lista «{names.get(r['list_id'], '?')}» a «{target['name']}»{reason}", now)
-                 for r in moving])
+                """INSERT INTO prospect_status (id, status, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at""", statuses)
+            self.conn.executemany("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)", events)
         return len(moving)
 
     def delete_list(self, list_id: int, move_to: Optional[int] = None, delete_prospects: bool = False) -> dict:
@@ -507,21 +629,141 @@ class LeadDatabase:
                 raise ValueError(f"La lista tiene {len(ids)} prospectos: elegí a qué lista pasan o confirmá que se borran")
         with self.conn:
             self.conn.execute("DELETE FROM prospect_lists WHERE id = ?", (list_id,))
+            self.conn.execute("DELETE FROM prospect_stages WHERE list_id = ?", (list_id,))
         return {"moved": moved, "deleted": deleted}
+
+    # ------------------------------------------------------------------ Columnas del tablero (propias de cada lista)
+
+    def _stage_map(self) -> dict[int, list[dict]]:
+        """Las columnas guardadas de cada lista, en orden: {list_id: [columna, ...]}."""
+        out: dict[int, list[dict]] = {}
+        for r in self.conn.execute("SELECT * FROM prospect_stages ORDER BY list_id, position, id"):
+            stage = dict(r)
+            stage["open"], stage["entry"] = bool(stage["open"]), bool(stage["entry"])
+            out.setdefault(stage["list_id"], []).append(stage)
+        return out
+
+    def _stages_of(self, list_id: Optional[int], stage_map: Optional[dict] = None) -> list[dict]:
+        """Las columnas de una lista (las de siempre si todavía no tiene las suyas)."""
+        stages = (stage_map if stage_map is not None else self._stage_map()).get(list_id)
+        return stages or _default_stages(list_id)
+
+    def stages(self, list_id: int) -> list[dict]:
+        """Las columnas de una lista en orden, con cuántos prospectos hay en cada una."""
+        current = self.get_list(list_id)
+        if current is None:
+            raise LookupError("No existe esa lista")
+        return current["stages"]
+
+    def _stage(self, list_id: int, stage_id: int) -> dict:
+        stage = next((s for s in self.stages(list_id) if s["id"] == stage_id), None)
+        if stage is None:
+            raise LookupError("Esa lista no tiene esa columna")
+        return stage
+
+    def _clean_stage_fields(self, list_id: int, label: Optional[str], color: Optional[str],
+                            exclude_id: Optional[int] = None):
+        if label is not None:
+            label = " ".join(label.split())[:MAX_STAGE_LABEL]
+            if not label:
+                raise ValueError("La columna necesita un nombre")
+            clash = self.conn.execute(
+                "SELECT 1 FROM prospect_stages WHERE list_id = ? AND label = ? COLLATE NOCASE AND id != ?",
+                (list_id, label, exclude_id or 0)).fetchone()
+            if clash:
+                raise ValueError(f"Esta lista ya tiene una columna «{label}»")
+        if color is not None:
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                raise ValueError("Color inválido: usá el formato #rrggbb")
+            color = color.lower()
+        return label, color
+
+    def create_stage(self, list_id: int, label: str, color: Optional[str] = None, open_: bool = True) -> dict:
+        """Agrega una columna al final del tablero de la lista. Devuelve la columna."""
+        current = self.stages(list_id)
+        if len(current) >= MAX_STAGES:
+            raise ValueError(f"Hasta {MAX_STAGES} columnas por lista")
+        label, color = self._clean_stage_fields(list_id, label, color)
+        used = {s["color"] for s in current}
+        color = color or next((c for c in STAGE_COLORS if c not in used), STAGE_COLORS[0])
+        key = _stage_key(label, {s["key"] for s in current})
+        position = max((s["position"] for s in current), default=-1) + 1
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT INTO prospect_stages (list_id, key, label, color, help, position, open, entry)
+                   VALUES (?, ?, ?, ?, NULL, ?, ?, 0)""", (list_id, key, label, color, position, int(open_)))
+        return self._stage(list_id, int(cur.lastrowid))
+
+    def update_stage(self, list_id: int, stage_id: int, label: Optional[str] = None, color: Optional[str] = None,
+                     open_: Optional[bool] = None) -> dict:
+        """Cambia lo que se pase (None = no cambia). Renombrar cambia solo el nombre: los prospectos siguen ahí."""
+        stage = self._stage(list_id, stage_id)
+        label, color = self._clean_stage_fields(list_id, label, color, exclude_id=stage_id)
+        with self.conn:
+            if label is not None and label != stage["label"]:
+                self.conn.execute("UPDATE prospect_stages SET label = ?, help = NULL WHERE id = ?", (label, stage_id))
+            if color is not None:
+                self.conn.execute("UPDATE prospect_stages SET color = ? WHERE id = ?", (color, stage_id))
+            if open_ is not None:
+                self.conn.execute("UPDATE prospect_stages SET open = ? WHERE id = ?", (int(open_), stage_id))
+        return self._stage(list_id, stage_id)
+
+    def reorder_stages(self, list_id: int, stage_ids: list[int]) -> list[dict]:
+        """Ordena las columnas de la lista: `stage_ids` son todas, en el orden nuevo."""
+        current = self.stages(list_id)
+        if sorted(stage_ids) != sorted(s["id"] for s in current):
+            raise ValueError("Mandá todas las columnas de la lista, cada una una vez, en el orden nuevo")
+        with self.conn:
+            self.conn.executemany("UPDATE prospect_stages SET position = ? WHERE id = ?",
+                                  [(i, stage_id) for i, stage_id in enumerate(stage_ids)])
+        return self.stages(list_id)
+
+    def delete_stage(self, list_id: int, stage_id: int, move_to: Optional[int] = None) -> dict:
+        """Borra una columna. Si tiene prospectos, hay que decir a qué columna de la lista pasan (`move_to`):
+        queda en el historial de cada uno. La de entrada no se borra."""
+        stage = self._stage(list_id, stage_id)
+        if stage["entry"]:
+            raise ValueError(f"«{stage['label']}» es la columna de entrada (ahí caen los prospectos nuevos): "
+                             "se puede renombrar o mover, pero no borrar")
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT l.id FROM leads l JOIN prospect_status s ON s.id = l.id WHERE l.list_id = ? AND s.status = ?",
+            (list_id, stage["key"]))]
+        target = None
+        if ids:
+            if move_to is None:
+                raise ValueError(f"La columna tiene {len(ids)} prospectos: elegí a qué columna pasan")
+            if move_to == stage_id:
+                raise ValueError("Elegí otra columna para pasar sus prospectos")
+            target = next((s for s in self.stages(list_id) if s["id"] == move_to), None)
+            if target is None:
+                raise ValueError("La columna a la que pasan tiene que ser de la misma lista")
+        now = _now()
+        with self.conn:
+            if target is not None:
+                self.conn.executemany("UPDATE prospect_status SET status = ?, updated_at = ? WHERE id = ?",
+                                      [(target["key"], now, i) for i in ids])
+                self.conn.executemany(
+                    "INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)",
+                    [(i, target["key"], f"Se borró la columna «{stage['label']}»: pasó a «{target['label']}»", now)
+                     for i in ids])
+            self.conn.execute("DELETE FROM prospect_stages WHERE id = ?", (stage_id,))
+        return {"moved": len(ids)}
 
     def update_prospect(self, lead_id: str, status: Optional[str] = None, note: Optional[str] = None) -> bool:
         """Cambia el estado de un prospecto (cada cambio queda en el historial) y, si viene, suma una nota.
         Devuelve False si el prospecto no existe."""
-        if status is not None and status not in PROSPECT_STATUSES:
-            raise ValueError(f"Estado desconocido: '{status}'")
-        if self.conn.execute("SELECT 1 FROM leads WHERE id = ?", (lead_id,)).fetchone() is None:
+        lead = self.conn.execute("SELECT list_id FROM leads WHERE id = ?", (lead_id,)).fetchone()
+        if lead is None:
             return False
+        stages = self._stages_of(lead["list_id"])
+        if status is not None and status not in {s["key"] for s in stages}:
+            raise ValueError(f"Estado desconocido: '{status}' (no es una columna de la lista del prospecto)")
         if note and note.strip():
             self.add_note(lead_id, note)
         if status is None:  # sin estado nuevo no se toca la columna (ni desde cuándo está en ella)
             return True
         current = self.conn.execute("SELECT status FROM prospect_status WHERE id = ?", (lead_id,)).fetchone()
-        old_status = current["status"] if current else PROSPECT_STATUSES[0]
+        old_status = current["status"] if current else _entry_stage(stages)["key"]
         new_status = status or old_status
         if current and new_status == old_status:
             return True
@@ -805,7 +1047,7 @@ class LeadDatabase:
 
     def save_to_list(self, rows: list[dict], detail: str, list_id: Optional[int] = None,
                      move_existing: bool = False) -> dict:
-        """Guarda negocios en una lista (sin lista = la primera). Los nuevos arrancan "pendiente" con `detail` en su
+        """Guarda negocios en una lista (sin lista = la primera). Los nuevos arrancan en la columna de entrada con `detail` en su
         historial. Los que ya estaban actualizan sus datos y no pierden su estado ni sus notas; si estaban en otra
         lista, se mudan solo con `move_existing` (si no, vuelven en `elsewhere` para preguntar)."""
         target = list_id or self.default_list_id()
@@ -816,12 +1058,13 @@ class LeadDatabase:
         if not data:
             return report
         before = {r["id"]: r["list_id"] for r in self.conn.execute("SELECT id, list_id FROM leads")}
+        entry = _entry_stage(self._stages_of(target))["key"]
         self._upsert_rows(data, target)
         now = _now()
         report["new"] = [r["id"] for r in data if r["id"] not in before]
         with self.conn:
             self.conn.executemany("INSERT INTO prospect_events (id, status, detail, at) VALUES (?, ?, ?, ?)",
-                                  [(i, PROSPECT_STATUSES[0], detail, now) for i in report["new"]])
+                                  [(i, entry, detail, now) for i in report["new"]])
         others = [r for r in data if r["id"] in before and before[r["id"]] != target]
         if others and move_existing:
             self.move_to_list([r["id"] for r in others], target)
@@ -850,7 +1093,8 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
     """Escribe los leads como 'xlsx' o 'csv' en una ruta o en un buffer binario."""
     import pandas as pd
 
-    extra = [c for c in ("distance_km", "list_name", "status", "priority", "tags", "next_contact", "note", "note_at")
+    extra = [c for c in ("distance_km", "list_name", "status", "status_label", "priority", "tags", "next_contact",
+                         "note", "note_at")
              if rows and c in rows[0]]
     df = pd.DataFrame(rows, columns=[c for c in COLUMNS if c != "maps_profile"] + extra)
     if "tags" in df.columns:

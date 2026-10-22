@@ -41,6 +41,10 @@ from gmaps_scraper.api.schemas import (
     SearchIn,
     SearchLabelIn,
     SearchOut,
+    StageDeletedOut,
+    StageIn,
+    StageOrderIn,
+    StageUpdateIn,
     StatsOut,
     ZonePreviewIn,
 )
@@ -515,11 +519,68 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
+    # ------------------------------------------------------------------ columnas del tablero de cada lista
+
+    @app.post("/api/prospect-lists/{list_id}/stages", response_model=ProspectListOut, status_code=201,
+              tags=["prospectos"])
+    def create_stage(list_id: int, body: StageIn) -> dict:
+        """Agrega una columna al final del tablero de la lista. Devuelve la lista con sus columnas."""
+        with open_db() as db:
+            try:
+                db.create_stage(list_id, body.label, color=body.color, open_=body.open)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return db.get_list(list_id)
+
+    @app.put("/api/prospect-lists/{list_id}/stages/order", response_model=ProspectListOut, tags=["prospectos"])
+    def reorder_stages(list_id: int, body: StageOrderIn) -> dict:
+        """Ordena las columnas: se mandan todas, en el orden nuevo. Nadie cambia de columna."""
+        with open_db() as db:
+            try:
+                db.reorder_stages(list_id, body.ids)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return db.get_list(list_id)
+
+    @app.patch("/api/prospect-lists/{list_id}/stages/{stage_id}", response_model=ProspectListOut, tags=["prospectos"])
+    def update_stage(list_id: int, stage_id: int, body: StageUpdateIn) -> dict:
+        """Renombra, cambia el color o marca abierta / cerrada una columna (lo que venga)."""
+        with open_db() as db:
+            try:
+                db.update_stage(list_id, stage_id, label=body.label, color=body.color, open_=body.open)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return db.get_list(list_id)
+
+    @app.delete("/api/prospect-lists/{list_id}/stages/{stage_id}", response_model=StageDeletedOut,
+                tags=["prospectos"])
+    def delete_stage(list_id: int, stage_id: int,
+                     move_to: Optional[int] = Query(None, description="Columna de la lista a la que pasan sus prospectos.")) -> dict:
+        """Borra una columna. Si tiene prospectos hay que decir a qué columna pasan (queda en su historial).
+        La de entrada no se borra."""
+        with open_db() as db:
+            try:
+                return db.delete_stage(list_id, stage_id, move_to=move_to)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
     @app.patch("/api/prospects/{lead_id}", response_model=LeadOut, tags=["prospectos"])
     def update_prospect(lead_id: str, body: ProspectUpdateIn) -> dict:
         """Mueve el prospecto de columna en el tablero (y, si viene `note`, la suma al historial de notas)."""
         with open_db() as db:
-            if not db.update_prospect(lead_id, status=body.status, note=body.note):
+            try:
+                found = db.update_prospect(lead_id, status=body.status, note=body.note)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if not found:
                 raise HTTPException(404, "Ese negocio no está en Mis prospectos")
             if "instagram" in body.model_fields_set:  # cambia el puntaje de propensión
                 db.set_instagram(lead_id, body.instagram)
