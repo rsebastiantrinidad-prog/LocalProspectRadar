@@ -422,12 +422,13 @@ class LeadDatabase:
 
     def _attach_status(self, rows: list[dict]) -> list[dict]:
         """Agrega `status`, `status_label` y `status_updated_at` (sin fila = la columna de entrada de su lista), la
-        última nota con su fecha (`note`, `note_at`, `notes_count`), lo asignado a mano (`priority`, `tags`,
+        última nota con su fecha (`note`, `note_at`, `notes_count`) y el texto de todas (`notes_text`, para buscar), lo asignado a mano (`priority`, `tags`,
         `next_contact`) y el aviso de seguimiento (`follow_up`, solo en columnas abiertas) a cada prospecto."""
         ids = [r["id"] for r in rows]
         found: dict[str, sqlite3.Row] = {}
         notes: dict[str, sqlite3.Row] = {}
         meta: dict[str, sqlite3.Row] = {}
+        all_notes: dict[str, list[str]] = {}
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             marks = ", ".join("?" for _ in chunk)
@@ -437,6 +438,8 @@ class LeadDatabase:
                 f"""SELECT n.id, n.text, COALESCE(n.updated_at, n.created_at) AS at, c.total
                     FROM prospect_notes n JOIN (SELECT id, MAX(seq) AS last, COUNT(*) AS total FROM prospect_notes
                                                 WHERE id IN ({marks}) GROUP BY id) c ON c.id = n.id AND c.last = n.seq""", chunk)})
+            for r in self.conn.execute(f"SELECT id, text FROM prospect_notes WHERE id IN ({marks}) ORDER BY seq DESC", chunk):
+                all_notes.setdefault(r["id"], []).append(r["text"])
         stage_map = self._stage_map()
         for r in rows:
             st, note = found.get(r["id"]), notes.get(r["id"])
@@ -445,6 +448,7 @@ class LeadDatabase:
             r["note"] = note["text"] if note else None
             r["note_at"] = note["at"] if note else None
             r["notes_count"] = note["total"] if note else 0
+            r["notes_text"] = "\n".join(all_notes.get(r["id"], [])) or None
             m = meta.get(r["id"])
             r["priority"] = m["priority"] if m else None
             r["tags"] = json.loads(m["tags"]) if m else []

@@ -134,3 +134,17 @@ def test_add_manual_saves_a_lead_outside_any_search_and_keeps_its_history_on_upd
         assert prospect["website_type"] == "custom_domain"  # los datos se actualizaron
         assert prospect["status"] == "contactado"  # el estado y las notas no se reinician
         assert prospect["notes_count"] == 1
+
+
+def test_prospects_carry_the_text_of_every_note_for_searching(tmp_path):
+    with LeadDatabase(tmp_path / "leads.db") as db:
+        db.upsert(lead("a", WebsiteType.NONE, 90))
+        db.upsert(lead("b", WebsiteType.NONE, 80))
+        db.add_note("a", "Atendió la dueña")
+        db.add_note("a", "Me pasó otro número: 351 555 1678")
+        prospects = {p["id"]: p for p in db.query_leads()}
+        assert prospects["a"]["note"] == "Me pasó otro número: 351 555 1678", "la tarjeta sigue mostrando la última"
+        assert prospects["a"]["notes_text"] == "Me pasó otro número: 351 555 1678\nAtendió la dueña"
+        assert prospects["b"]["notes_text"] is None
+        db.edit_note("a", db.notes("a")[1]["id"], "Atendió el dueño")
+        assert "Atendió el dueño" in db.get_prospect("a")["notes_text"]

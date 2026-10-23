@@ -174,6 +174,7 @@ export interface Lead {
   note?: string | null;            // la última nota
   note_at?: string | null;         // cuándo se escribió (o editó) la última nota
   notes_count?: number;
+  notes_text?: string | null;      // el texto de todas las notas (para buscar)
   status_updated_at?: string | null;
   priority?: Priority | null;
   tags?: string[] | null;

@@ -10,6 +10,7 @@ import { addDays, allTags, dayText, FollowUpBadge, notifyFollowUps, PRIORITIES, 
 import { DeleteListDialog, ListDialog, rememberList, useLists } from "./lists";
 import { ProspectDrawer } from "./ProspectDrawer";
 import { removeWarning } from "./remove";
+import { matchesQuery } from "./search";
 import { QUADRANT_ORDER, QUADRANTS, QuadrantChip } from "./score";
 import { ColumnsDialog, useCollapsed } from "./stages";
 import { daysSince, entryOf, mergedStages, STATUSES, stagesOf } from "./statuses";
@@ -114,13 +115,12 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
 
   const categories = useMemo(() => [...new Set(inList.map((l) => l.query_category))].sort((a, b) => a.localeCompare(b, "es")), [inList]);
   const shown = useMemo(() => {
-    const q = text.trim().toLowerCase();
     return inList.filter((l) => (!category || l.query_category === category)
       && (!quadrant || l.prospect_score?.quadrant === quadrant)
       && (!priority || (priority === "none" ? !l.priority : l.priority === priority))
       && (!tag || (l.tags ?? []).includes(tag))
       && (!followUps || !!l.follow_up)
-      && (!q || `${l.name} ${l.phone ?? ""} ${l.note ?? ""} ${l.address ?? ""} ${(l.tags ?? []).join(" ")}`.toLowerCase().includes(q)))
+      && matchesQuery(l, text))
       // en cada columna: primero tu prioridad (alta, media, baja), después los que piden seguimiento y al final el puntaje
       .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority)
         || Number(!!b.follow_up) - Number(!!a.follow_up)
@@ -265,7 +265,7 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
       ) : (
         <>
           <div className="filters">
-            <input className="input" style={{ width: 260 }} placeholder="Buscar por nombre, teléfono o nota…" value={text}
+            <input className="input" style={{ width: 260 }} placeholder="Buscar por nombre, teléfono (aunque sean 4 dígitos) o nota…" value={text}
               onChange={(e) => setText(e.target.value)} aria-label="Buscar prospectos" />
             {categories.length > 1 && (
               <select className="select" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="Rubro">

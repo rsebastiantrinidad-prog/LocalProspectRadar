@@ -274,6 +274,7 @@ class LeadOut(BaseModel):
     note: Optional[str] = Field(None, description="La última nota.")
     note_at: Optional[str] = Field(None, description="Cuándo se escribió (o editó) la última nota.")
     notes_count: Optional[int] = None
+    notes_text: Optional[str] = Field(None, description="Solo en Mis prospectos: el texto de todas las notas, para buscar.")
     priority: Optional[Literal["alta", "media", "baja"]] = Field(None, description="Solo en Mis prospectos: asignada a mano.")
     tags: Optional[list[str]] = Field(None, description="Solo en Mis prospectos.")
     next_contact: Optional[str] = Field(None, description="Solo en Mis prospectos: cuándo volver a contactarlo (AAAA-MM-DD).")
