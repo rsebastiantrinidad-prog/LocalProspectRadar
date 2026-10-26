@@ -328,12 +328,17 @@ export function ContactsSection({ lead, onSaved }: { lead: Lead; onSaved: (lead:
       )}
       {mode == null && (
         <span className="row" style={{ gap: 6 }}>
-          {site && (
-            <button type="button" className="btn btn-secondary btn-sm" title={`Lee ${siteName(site)}: inicio y páginas de contacto`}
-              onClick={() => { setNote(null); setMode("web"); }}>Buscar mail en su web</button>
-          )}
+          <button type="button" className="btn btn-secondary btn-sm" disabled={!site}
+            title={site ? `Lee ${siteName(site)}: inicio y páginas de contacto` : "No tiene sitio web propio"}
+            onClick={() => { setNote(null); setMode("web"); }}>Buscar mail en su web</button>
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setNote(null); setMode("paste"); }}>Pegar datos de su página</button>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setNote(null); setMode("add"); }}>＋ Agregar a mano</button>
+        </span>
+      )}
+      {mode == null && !site && (
+        <span className="hint">
+          No tiene sitio web propio{lead.website_type === "social_media" ? " (solo redes)" : ""}: abrí su página, copiá sus datos y usá
+          «Pegar datos de su página». Si sabés su web, agregala a mano como «Web» y se habilita la búsqueda.
         </span>
       )}
       {note && <span className={note.kind === "error" ? "field-error" : "hint"} role={note.kind === "error" ? "alert" : "status"}>{note.text}</span>}

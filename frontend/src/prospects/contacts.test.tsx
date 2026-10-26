@@ -146,10 +146,10 @@ describe("contactos en la ficha", () => {
       },
     });
     render(<App />);
-    // sin sitio propio no aparece el botón
+    // sin sitio propio el botón se ve, deshabilitado, y dice por qué y qué hacer
     await user.click(await screen.findByRole("button", { name: "Abrir Solo Facebook" }));
-    expect(await screen.findByRole("button", { name: "Pegar datos de su página" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Buscar mail en su web" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Buscar mail en su web" })).toBeDisabled();
+    expect(screen.getByText(/No tiene sitio web propio \(solo redes\)/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Abrir Ferretería Sur" }));
     await user.click(await screen.findByRole("button", { name: "Buscar mail en su web" }));
