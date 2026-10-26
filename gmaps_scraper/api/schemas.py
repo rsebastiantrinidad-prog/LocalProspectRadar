@@ -275,10 +275,47 @@ class LeadOut(BaseModel):
     note_at: Optional[str] = Field(None, description="Cuándo se escribió (o editó) la última nota.")
     notes_count: Optional[int] = None
     notes_text: Optional[str] = Field(None, description="Solo en Mis prospectos: el texto de todas las notas, para buscar.")
+    contacts: Optional[list["ContactOut"]] = Field(None, description="Solo en Mis prospectos: mails, teléfonos y redes además del de Maps.")
     priority: Optional[Literal["alta", "media", "baja"]] = Field(None, description="Solo en Mis prospectos: asignada a mano.")
     tags: Optional[list[str]] = Field(None, description="Solo en Mis prospectos.")
     next_contact: Optional[str] = Field(None, description="Solo en Mis prospectos: cuándo volver a contactarlo (AAAA-MM-DD).")
     follow_up: Optional[FollowUpOut] = Field(None, description="Solo en Mis prospectos: si pide seguimiento hoy.")
+
+
+ContactKind = Literal["email", "phone", "whatsapp", "instagram", "facebook", "web", "other"]
+
+
+class ContactOut(BaseModel):
+    id: int
+    kind: ContactKind
+    value: str
+    label: Optional[str] = None
+    source: str = "manual"
+    created_at: str
+
+
+class ContactIn(BaseModel):
+    kind: ContactKind
+    value: str = Field(..., max_length=200)
+    label: Optional[str] = Field(None, max_length=40, description="Por ejemplo: 'el dueño', 'administración'.")
+
+
+class ContactParseIn(BaseModel):
+    text: str = Field(..., max_length=20000, description="Texto copiado de la página del negocio (Facebook, un directorio…).")
+
+
+class ContactParsedOut(ContactIn):
+    exists: bool = Field(False, description="Ya está cargado en el prospecto.")
+
+
+class ContactsImportIn(BaseModel):
+    items: list[ContactIn] = Field(min_length=1, max_length=30)
+
+
+class ContactsImportOut(BaseModel):
+    added: int
+    skipped: int
+    contacts: list[ContactOut]
 
 
 class ImportPlaceIn(BaseModel):

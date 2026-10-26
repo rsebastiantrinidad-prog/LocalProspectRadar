@@ -704,3 +704,15 @@ tr:hover .editable-label-edit, .card-header .editable-label-edit, .editable-labe
 .editable-label-edit svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .editable-label.editing { display: inline-block; width: 100%; max-width: 320px; }
 .input-inline { width: 100%; padding: 4px 8px; font-size: inherit; }
+
+/* otros contactos del prospecto */
+.contact-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.contact-list li { display: flex; align-items: center; gap: 6px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 8px; font-size: 13px; }
+.contact-kind { width: 18px; text-align: center; color: var(--muted); flex: none; }
+.contact-value { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.contact-x { color: var(--faint); }
+.contact-x:hover { color: var(--red); background: var(--red-soft); }
+.contact-paste, .contact-add { display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; }
+.contact-found { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.contact-found .check { display: flex; gap: 8px; align-items: center; }
+.contact-found .contact-kind { width: auto; min-width: 70px; text-align: left; }

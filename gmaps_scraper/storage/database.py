@@ -9,6 +9,8 @@
 - `prospect_meta`: lo que se le asigna a mano a cada prospecto: prioridad, tags y cuándo volver a contactarlo.
 - `prospect_lists`: las listas (solapas) de Mis prospectos. Cada prospecto está en una sola (`leads.list_id`);
   al pasar a listas, los que ya existían quedaron en "General" (antes se hace una copia de la base).
+- `prospect_contacts`: los contactos de cada prospecto (mails, teléfonos, WhatsApp, redes), cargados a mano o
+  leídos de un texto pegado.
 - `prospect_stages`: las columnas del tablero de cada lista (nombre, color, orden, abierta o cerrada). El estado
   de un prospecto es la clave de una columna de su lista; las listas que ya existían recibieron las seis de
   siempre, con las mismas claves (antes se hace una copia de la base).
@@ -25,6 +27,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Optional, Union
 
 from gmaps_scraper.models import LeadRecord, Reputation, SampleReview, WebsiteType
+from gmaps_scraper.pipeline.contacts import clean_contact, clean_label
 from gmaps_scraper.pipeline.follow_up import OPEN_STATUSES, PRIORITIES, clean_date, clean_tags, follow_up
 from gmaps_scraper.pipeline.prospect_score import INSTAGRAM_STATES, score_prospect
 
@@ -140,6 +143,21 @@ CREATE TABLE IF NOT EXISTS prospect_stages (
     entry    INTEGER NOT NULL DEFAULT 0,
     UNIQUE (list_id, key)
 );
+
+-- Contactos de cada prospecto además de su teléfono de Maps. `key` es la forma normalizada del dato: el mismo mail,
+-- número o usuario escrito de otra manera no se carga dos veces.
+CREATE TABLE IF NOT EXISTS prospect_contacts (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL,                 -- mismo id que leads
+    kind       TEXT NOT NULL,                 -- email | phone | whatsapp | instagram | facebook | web | other
+    value      TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    label      TEXT,                          -- "el dueño", "administración"
+    source     TEXT NOT NULL DEFAULT 'manual',  -- manual | pegado
+    created_at TEXT NOT NULL,
+    UNIQUE (id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_prospect_contacts_id ON prospect_contacts (id);
 
 -- Lo que se le asigna a mano a cada prospecto (mismo id que leads).
 CREATE TABLE IF NOT EXISTS prospect_meta (
@@ -377,6 +395,7 @@ class LeadDatabase:
             self.conn.executemany("DELETE FROM prospect_events WHERE id = ?", ids)
             self.conn.executemany("DELETE FROM prospect_notes WHERE id = ?", ids)
             self.conn.executemany("DELETE FROM prospect_meta WHERE id = ?", ids)
+            self.conn.executemany("DELETE FROM prospect_contacts WHERE id = ?", ids)
         return cur.rowcount if cur.rowcount >= 0 else len(ids)
 
     def saved_ids(self) -> set[str]:
@@ -429,6 +448,7 @@ class LeadDatabase:
         notes: dict[str, sqlite3.Row] = {}
         meta: dict[str, sqlite3.Row] = {}
         all_notes: dict[str, list[str]] = {}
+        contacts: dict[str, list[dict]] = {}
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
             marks = ", ".join("?" for _ in chunk)
@@ -440,6 +460,8 @@ class LeadDatabase:
                                                 WHERE id IN ({marks}) GROUP BY id) c ON c.id = n.id AND c.last = n.seq""", chunk)})
             for r in self.conn.execute(f"SELECT id, text FROM prospect_notes WHERE id IN ({marks}) ORDER BY seq DESC", chunk):
                 all_notes.setdefault(r["id"], []).append(r["text"])
+            for r in self.conn.execute(f"SELECT * FROM prospect_contacts WHERE id IN ({marks}) ORDER BY seq", chunk):
+                contacts.setdefault(r["id"], []).append(self._contact(r))
         stage_map = self._stage_map()
         for r in rows:
             st, note = found.get(r["id"]), notes.get(r["id"])
@@ -449,6 +471,7 @@ class LeadDatabase:
             r["note_at"] = note["at"] if note else None
             r["notes_count"] = note["total"] if note else 0
             r["notes_text"] = "\n".join(all_notes.get(r["id"], [])) or None
+            r["contacts"] = contacts.get(r["id"], [])
             m = meta.get(r["id"])
             r["priority"] = m["priority"] if m else None
             r["tags"] = json.loads(m["tags"]) if m else []
@@ -464,6 +487,72 @@ class LeadDatabase:
             if "list_id" in r:
                 r["list_name"] = names.get(r["list_id"])
         return rows
+
+    # ------------------------------------------------------------------ Contactos
+
+    MAX_CONTACTS = 30
+
+    @staticmethod
+    def _contact(row: sqlite3.Row) -> dict:
+        return {"id": row["seq"], "kind": row["kind"], "value": row["value"], "label": row["label"],
+                "source": row["source"], "created_at": row["created_at"]}
+
+    def _require_lead(self, lead_id: str) -> sqlite3.Row:
+        lead = self.conn.execute("SELECT id, phone FROM leads WHERE id = ?", (lead_id,)).fetchone()
+        if lead is None:
+            raise LookupError("Ese negocio no está en Mis prospectos")
+        return lead
+
+    def contacts(self, lead_id: str) -> list[dict]:
+        self._require_lead(lead_id)
+        return [self._contact(r) for r in self.conn.execute(
+            "SELECT * FROM prospect_contacts WHERE id = ? ORDER BY seq", (lead_id,))]
+
+    def add_contact(self, lead_id: str, kind: str, value: str, label: Optional[str] = None,
+                    source: str = "manual") -> tuple[dict, str]:
+        """Suma un contacto. Devuelve (contacto, "added" | "upgraded" | "exists"): si ya estaba, no se repite; un
+        teléfono que ya estaba y ahora se sabe que tiene WhatsApp pasa a ser WhatsApp ("upgraded")."""
+        self._require_lead(lead_id)
+        clean, key = clean_contact(kind, value)
+        label = clean_label(label)
+        existing = self.conn.execute("SELECT * FROM prospect_contacts WHERE id = ? AND key = ?", (lead_id, key)).fetchone()
+        with self.conn:
+            if existing is not None:
+                if kind == "whatsapp" and existing["kind"] == "phone":
+                    self.conn.execute("UPDATE prospect_contacts SET kind = 'whatsapp', value = ?, label = COALESCE(?, label) "
+                                      "WHERE seq = ?", (clean, label, existing["seq"]))
+                    return self._contact(self.conn.execute("SELECT * FROM prospect_contacts WHERE seq = ?", (existing["seq"],)).fetchone()), "upgraded"
+                return self._contact(existing), "exists"
+            total = self.conn.execute("SELECT COUNT(*) FROM prospect_contacts WHERE id = ?", (lead_id,)).fetchone()[0]
+            if total >= self.MAX_CONTACTS:
+                raise ValueError(f"Hasta {self.MAX_CONTACTS} contactos por prospecto")
+            cur = self.conn.execute(
+                "INSERT INTO prospect_contacts (id, kind, value, key, label, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (lead_id, kind, clean, key, label, source, _now()))
+        return self._contact(self.conn.execute("SELECT * FROM prospect_contacts WHERE seq = ?", (cur.lastrowid,)).fetchone()), "added"
+
+    def add_contacts(self, lead_id: str, items: list[dict], source: str = "pegado") -> dict:
+        """Suma varios (los que ya estaban se saltean). Devuelve cuántos se sumaron y cuántos ya estaban."""
+        added = skipped = 0
+        for item in items:
+            try:
+                _, status = self.add_contact(lead_id, item["kind"], item["value"], item.get("label"), source)
+            except ValueError:
+                skipped += 1
+                continue
+            if status == "exists":
+                skipped += 1
+            else:
+                added += 1
+        return {"added": added, "skipped": skipped}
+
+    def delete_contact(self, lead_id: str, contact_id: int) -> bool:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM prospect_contacts WHERE id = ? AND seq = ?", (lead_id, contact_id))
+        return cur.rowcount > 0
+
+    def known_contact_keys(self, lead_id: str) -> set[str]:
+        return {r[0] for r in self.conn.execute("SELECT key FROM prospect_contacts WHERE id = ?", (lead_id,))}
 
     # ------------------------------------------------------------------ Prioridad, tags y recontacto
 
@@ -1103,6 +1192,10 @@ def write_leads(rows: list[dict], target: Union[Path, BinaryIO], fmt: str) -> No
     df = pd.DataFrame(rows, columns=[c for c in COLUMNS if c != "maps_profile"] + extra)
     if "tags" in df.columns:
         df["tags"] = [", ".join(r.get("tags") or []) for r in rows]
+    if rows and "contacts" in rows[0]:
+        df["mails"] = [", ".join(c["value"] for c in r.get("contacts") or [] if c["kind"] == "email") for r in rows]
+        df["otros_contactos"] = [", ".join(f"{c['value']}{' (' + c['label'] + ')' if c.get('label') else ''}"
+                                           for c in r.get("contacts") or [] if c["kind"] != "email") for r in rows]
     if rows and any(r.get("prospect_score") for r in rows):
         scores = [r.get("prospect_score") or {} for r in rows]
         df.insert(df.columns.get_loc("lead_score") + 1, "prioridad", [s.get("priority") for s in scores])

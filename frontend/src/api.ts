@@ -103,6 +103,28 @@ export interface FollowUps {
   }[];
 }
 
+// Un contacto del prospecto, además del teléfono que trajo Maps (cargado a mano o leído de un texto pegado).
+export type ContactKind = "email" | "phone" | "whatsapp" | "instagram" | "facebook" | "web" | "other";
+
+export interface Contact {
+  id: number;
+  kind: ContactKind;
+  value: string;
+  label: string | null;
+  source: string;                  // manual | pegado
+  created_at: string;
+}
+
+export interface ContactDraft {
+  kind: ContactKind;
+  value: string;
+  label?: string | null;
+}
+
+export interface ParsedContact extends ContactDraft {
+  exists: boolean;                 // ya está cargado
+}
+
 // Una columna del tablero. Cada lista tiene las suyas; `key` es lo que se guarda como estado y no cambia aunque
 // se la renombre. La de entrada (`entry`) es donde caen los nuevos; las abiertas (`open`) piden seguimiento.
 export interface BoardStage {
@@ -175,6 +197,7 @@ export interface Lead {
   note_at?: string | null;         // cuándo se escribió (o editó) la última nota
   notes_count?: number;
   notes_text?: string | null;      // el texto de todas las notas (para buscar)
+  contacts?: Contact[];            // mails, teléfonos, WhatsApp y redes además del teléfono de Maps
   status_updated_at?: string | null;
   priority?: Priority | null;
   tags?: string[] | null;
@@ -541,6 +564,15 @@ export const api = {
   saveResults: (id: number, ids: string[], list_id?: number | null, move_existing = false) =>
     request<SaveReport>(`/api/searches/${id}/save`, post({ ids, list_id: list_id ?? null, move_existing })),
   prospects: () => request<Lead[]>("/api/prospects"),
+  addContact: (id: string, body: ContactDraft) =>
+    request<Contact>(`/api/prospects/${encodeURIComponent(id)}/contacts`, post(body)),
+  deleteContact: (id: string, contactId: number) =>
+    request<{ removed: number }>(`/api/prospects/${encodeURIComponent(id)}/contacts/${contactId}`, { method: "DELETE" }),
+  // lee un texto pegado (no guarda nada) y suma los elegidos
+  parseContacts: (id: string, text: string) =>
+    request<ParsedContact[]>(`/api/prospects/${encodeURIComponent(id)}/contacts/parse`, post({ text })),
+  importContacts: (id: string, items: ContactDraft[]) =>
+    request<{ added: number; skipped: number; contacts: Contact[] }>(`/api/prospects/${encodeURIComponent(id)}/contacts/import`, post({ items })),
   prospectNotes: (id: string) => request<ProspectNote[]>(`/api/prospects/${encodeURIComponent(id)}/notes`),
   addNote: (id: string, text: string) => request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes`, post({ text })),
   editNote: (id: string, noteId: number, text: string) =>

@@ -1,7 +1,7 @@
 import type { Lead } from "../api";
 
 // Buscador de Mis prospectos. Texto: sin distinguir mayúsculas ni tildes, en nombre, teléfono, notas (todas),
-// dirección y tags. Números (3 dígitos o más, aunque tengan espacios, guiones o paréntesis): se comparan solo los
+// contactos (mails, redes), dirección y tags. Números (3 dígitos o más, aunque tengan espacios, guiones o paréntesis): se comparan solo los
 // dígitos contra cada teléfono del prospecto y de sus notas, así "1678" encuentra "0351 555-1678" y
 // "+54 9 351 555 1678"; la dirección no cuenta.
 
@@ -36,9 +36,11 @@ export function matchesQuery(lead: Lead, query: string): boolean {
   const digits = numberQuery(q);
   const names = plain(`${lead.name} ${(lead.tags ?? []).join(" ")}`);
   if (digits) {
-    const numbers = [digitsOf(lead.phone ?? ""), ...numbersIn(lead.notes_text ?? lead.note)];
+    const numbers = [digitsOf(lead.phone ?? ""), ...numbersIn(lead.notes_text ?? lead.note),
+      ...(lead.contacts ?? []).filter((c) => c.kind === "phone" || c.kind === "whatsapp").map((c) => digitsOf(c.value))];
     return numbers.some((n) => n.includes(digits)) || names.includes(plain(q));
   }
-  return plain(`${lead.name} ${lead.phone ?? ""} ${lead.notes_text ?? lead.note ?? ""} ${lead.address ?? ""} ${(lead.tags ?? []).join(" ")}`)
+  const contacts = (lead.contacts ?? []).map((c) => `${c.value} ${c.label ?? ""}`).join(" ");
+  return plain(`${lead.name} ${lead.phone ?? ""} ${lead.notes_text ?? lead.note ?? ""} ${contacts} ${lead.address ?? ""} ${(lead.tags ?? []).join(" ")}`)
     .includes(plain(q));
 }

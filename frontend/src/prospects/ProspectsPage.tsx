@@ -36,6 +36,7 @@ function Card({ lead, listName, onOpen, onRemove, onDragStart, onDragEnd }: {
         <QuadrantChip score={lead.prospect_score} withPriority />
         <span className={`chip ${WEB[lead.website_type].chip}`}>{WEB[lead.website_type].label}</span>
         {rep?.total ? <span className={`chip${(rep.negative_ratio ?? 0) >= 0.15 ? " orange" : ""}`}>{pct(rep.negative_ratio)} quejas</span> : null}
+        {lead.contacts?.some((c) => c.kind === "email") && <span className="chip" title="Tiene mail cargado">✉ mail</span>}
       </span>
       {lead.follow_up ? <FollowUpBadge followUp={lead.follow_up} /> : lead.next_contact && lead.next_contact > addDays(0) ? (
         <span className="small faint">Volver a contactar {dayText(lead.next_contact)}</span>

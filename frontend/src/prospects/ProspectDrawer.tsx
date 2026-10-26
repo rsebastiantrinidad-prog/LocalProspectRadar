@@ -4,6 +4,7 @@ import { api, type InstagramState, type Lead, type Priority, type ProspectEvent,
 import { Alert, Spinner } from "../components/ui";
 import { dateTime, num, pct } from "../format";
 import { WEB } from "../search/web";
+import { ContactsSection } from "./contacts";
 import { addDays, dayText, FollowUpBadge, notifyFollowUps, PRIORITIES, PRIORITY_ORDER, TagsInput } from "./followup";
 import { notifyLists } from "./lists";
 import { MessageDialog } from "./MessageDialog";
@@ -266,6 +267,8 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
             <div><span className="muted">% de quejas</span><span>{rep?.total ? pct(rep.negative_ratio) : "—"}</span></div>
             <div><span className="muted">Teléfono</span><span>{lead.phone ?? "—"}</span></div>
           </div>
+
+          <ContactsSection lead={lead} onSaved={onSaved} />
 
           <ScoreSection lead={lead} onInstagram={setInstagram} saving={savingSignal} />
 

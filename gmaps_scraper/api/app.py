@@ -18,8 +18,15 @@ from fastapi.staticfiles import StaticFiles
 from gmaps_scraper.api.deep import DeepRunner, load_sector_rows, register_deep_routes
 from gmaps_scraper.api.import_runner import ImportCommandBuilder, PlaceImportError, default_import_command, run_import
 from gmaps_scraper.api.runner import SearchRunner
+from gmaps_scraper.pipeline.contacts import clean_contact, extract_contacts
 from gmaps_scraper.proc import CommandBuilder, default_command
 from gmaps_scraper.api.schemas import (
+    ContactIn,
+    ContactOut,
+    ContactParsedOut,
+    ContactParseIn,
+    ContactsImportIn,
+    ContactsImportOut,
     IdsIn,
     ImportPlaceIn,
     ListDeletedOut,
@@ -600,6 +607,63 @@ def create_app(
             items = db.follow_ups()
         due = sum(1 for i in items if i["follow_up"]["kind"] == "due")
         return {"count": len(items), "due": due, "stale": len(items) - due, "items": items}
+
+    # ------------------------------------------------------------------ contactos del prospecto
+
+    @app.get("/api/prospects/{lead_id}/contacts", response_model=list[ContactOut], tags=["prospectos"])
+    def prospect_contacts(lead_id: str) -> list[dict]:
+        """Mails, teléfonos, WhatsApp y redes del prospecto, además del teléfono que trajo Maps."""
+        with open_db() as db:
+            try:
+                return db.contacts(lead_id)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/prospects/{lead_id}/contacts", response_model=ContactOut, status_code=201, tags=["prospectos"])
+    def add_prospect_contact(lead_id: str, body: ContactIn) -> dict:
+        with open_db() as db:
+            try:
+                contact, status = db.add_contact(lead_id, body.kind, body.value, body.label)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        if status == "exists":
+            raise HTTPException(422, "Ese contacto ya está cargado")
+        return contact
+
+    @app.delete("/api/prospects/{lead_id}/contacts/{contact_id}", response_model=RemovedOut, tags=["prospectos"])
+    def delete_prospect_contact(lead_id: str, contact_id: int) -> dict:
+        with open_db() as db:
+            if not db.delete_contact(lead_id, contact_id):
+                raise HTTPException(404, "No existe ese contacto")
+        return {"removed": 1}
+
+    @app.post("/api/prospects/{lead_id}/contacts/parse", response_model=list[ContactParsedOut], tags=["prospectos"])
+    def parse_prospect_contacts(lead_id: str, body: ContactParseIn) -> list[dict]:
+        """Lee un texto pegado y devuelve los contactos que encuentra, marcando los que ya están cargados. No guarda
+        nada: el usuario elige cuáles sumar con `contacts/import`."""
+        with open_db() as db:
+            try:
+                db._require_lead(lead_id)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            known = db.known_contact_keys(lead_id)
+            phone = (db.get_prospect(lead_id) or {}).get("phone")
+        out = []
+        for c in extract_contacts(body.text, known_phone=phone):
+            out.append({**c, "exists": clean_contact(c["kind"], c["value"])[1] in known})
+        return out
+
+    @app.post("/api/prospects/{lead_id}/contacts/import", response_model=ContactsImportOut, tags=["prospectos"])
+    def import_prospect_contacts(lead_id: str, body: ContactsImportIn) -> dict:
+        """Suma los contactos elegidos (los que ya estaban se saltean)."""
+        with open_db() as db:
+            try:
+                result = db.add_contacts(lead_id, [i.model_dump() for i in body.items])
+                return {**result, "contacts": db.contacts(lead_id)}
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
 
     @app.get("/api/prospects/{lead_id}/notes", response_model=list[NoteOut], tags=["prospectos"])
     def prospect_notes(lead_id: str) -> list[dict]:

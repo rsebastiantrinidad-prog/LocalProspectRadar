@@ -53,6 +53,8 @@ búsqueda, una importación o un relevamiento del sector en curso, lo otro respo
   - el historial: `search_runs` + `run_results`;
   - "Mis prospectos": `leads`;
   - el seguimiento: `prospect_status`, `prospect_events`, `prospect_notes`, `prospect_meta`, `manual_signals`;
+  - los otros contactos (`prospect_contacts`; `key` normalizada evita repetidos; el texto pegado lo lee
+    `pipeline/contacts.py`, sin visitar páginas);
   - las listas (`prospect_lists`; cada prospecto está en una sola, `leads.list_id`) y las columnas del tablero de
     cada lista (`prospect_stages`).
 - `deep.db` (`deep/store.py`): reseñas compradas, problemas clasificados, grupos de etiquetas, corridas y uso de
