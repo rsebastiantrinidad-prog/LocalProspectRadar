@@ -188,7 +188,7 @@ def create_app(
             except asyncio.CancelledError:
                 log.info("Cierre interrumpido: el análisis ya recibió el aviso de detenerse")
 
-    app = FastAPI(title="Local Prospect Radar", version="1.3.0", lifespan=lifespan)
+    app = FastAPI(title="Local Prospect Radar", version="1.3.1", lifespan=lifespan)
     app.state.runner = runner
     app.state.deep_runner = deep_runner
     app.state.open_db = open_db
