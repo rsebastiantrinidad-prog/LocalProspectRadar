@@ -3,6 +3,7 @@ import { useEffect, useState, type KeyboardEvent } from "react";
 import type { AppConfig, ZonePreview } from "../api";
 import { Alert, Card, Spinner } from "../components/ui";
 import { num, plural } from "../format";
+import { coordText, currentPosition, locationErrorText } from "./location";
 
 export interface FormState {
   coord: string;
@@ -108,7 +109,27 @@ export function SearchForm({ config, form, onChange, preview, previewError, prev
   onSubmit: () => void;
 }) {
   const options = config?.default_categories ?? [];
+  const [locating, setLocating] = useState(false);
+  const [locationNote, setLocationNote] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const badRating = form.minRating != null && form.maxRating != null && form.maxRating < form.minRating;
+  async function useMyLocation() {
+    setLocating(true);
+    setLocationNote(null);
+    try {
+      const here = await currentPosition();
+      onChange({ coord: coordText(here) });
+      setLocationNote({
+        kind: "info",
+        text: here.accuracyM != null && here.accuracyM > 500
+          ? `Ubicación aproximada (±${Math.round(here.accuracyM)} m): si no es exacta, hacé clic en el mapa.`
+          : "Listo: el centro es donde estás.",
+      });
+    } catch (e) {
+      setLocationNote({ kind: "error", text: locationErrorText(e) });
+    } finally {
+      setLocating(false);
+    }
+  }
   const canSearch = !!preview && !previewError && !busy && !starting && !(form.maxReviews != null && form.maxReviews < form.minReviews)
     && !badRating;
   return (
@@ -119,6 +140,16 @@ export function SearchForm({ config, form, onChange, preview, previewError, prev
           <label htmlFor="f-coord">Coordenada central</label>
           <input id="f-coord" className="input" value={form.coord} placeholder="-31.4201, -64.1888" autoComplete="off"
             onChange={(e) => onChange({ coord: e.target.value })} />
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn btn-secondary btn-sm" disabled={locating} onClick={useMyLocation}>
+              {locating ? "Buscando tu ubicación…" : "📍 Usar mi ubicación"}
+            </button>
+            {locationNote && (
+              <span className={locationNote.kind === "error" ? "field-error" : "hint"} role={locationNote.kind === "error" ? "alert" : "status"}>
+                {locationNote.text}
+              </span>
+            )}
+          </div>
           {previewError ? <span className="field-error">{previewError}</span> : (
             <span className="hint">En Google Maps: clic derecho sobre el lugar → clic en las coordenadas para copiarlas. También acepta un link de Maps.</span>
           )}
