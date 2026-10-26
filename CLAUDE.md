@@ -35,8 +35,7 @@ npm run dev                                 # :5173 con recarga; /api pasa a :80
 .venv\Scripts\python.exe -m gmaps_scraper.main import-url "<link de Maps>" [--list-id 2]
 ```
 
-No hay linter configurado. `tests/test_api_deep.py::test_a_stopped_analysis_can_be_resumed_from_where_it_was`
-depende de tiempos y a veces falla sola: volver a correrla antes de buscar un error.
+No hay linter configurado.
 
 ## Arquitectura
 

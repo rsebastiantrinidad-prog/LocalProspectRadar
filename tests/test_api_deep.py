@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from gmaps_scraper.api import deep as deep_api
@@ -9,6 +11,18 @@ from tests.test_api import make_client, start, wait_until  # noqa: F401  (make_c
 
 def fake_engine(store, **kwargs):
     return DeepAnalysis(store, apify_factory=FakeApify, chat_factory=FakeGroq, tpm=250_000, **kwargs)
+
+
+class GatedEngine(DeepAnalysis):
+    """Retoma recién cuando el test abre `gate`: así se ve el análisis "en curso" sin depender de tiempos."""
+
+    def __init__(self, store, gate: threading.Event, **kwargs) -> None:
+        super().__init__(store, apify_factory=FakeApify, chat_factory=FakeGroq, tpm=250_000, **kwargs)
+        self.gate = gate
+
+    def resume_sector(self, *args, **kwargs) -> dict:
+        assert self.gate.wait(10), "el test no abrió la reanudación"
+        return super().resume_sector(*args, **kwargs)
 
 
 @pytest.fixture
@@ -170,7 +184,8 @@ def test_estimate_says_whether_the_analysis_fits_in_todays_groq_quota(make_clien
 
 
 def test_a_stopped_analysis_can_be_resumed_from_where_it_was(make_client, configured, tmp_path):
-    client = make_client(n=3, deep_engine_factory=fake_engine)
+    gate = threading.Event()
+    client = make_client(n=3, deep_engine_factory=lambda store, **kw: GatedEngine(store, gate, **kw))
     run = finished(client, client.post("/api/sector/deep", json={**BODY, "max_cost_usd": 1}).json()["id"])
     assert client.post(f"/api/sector/deep/{run['id']}/resume").status_code == 409, "ya terminó"
 
@@ -179,6 +194,7 @@ def test_a_stopped_analysis_can_be_resumed_from_where_it_was(make_client, config
     cost = store.get_run(run["id"])["cost_usd"]
     r = client.post(f"/api/sector/deep/{run['id']}/resume")
     assert r.status_code == 202 and r.json()["status"] == "running"
+    gate.set()
     done = finished(client, run["id"])
     assert done["status"] == "done" and done["report"]["coverage"]["businesses"] == 3
     assert done["cost_usd"] == pytest.approx(cost), "no se pagó de nuevo"
