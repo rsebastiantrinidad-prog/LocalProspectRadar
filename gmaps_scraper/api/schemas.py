@@ -310,6 +310,17 @@ class ContactParsedOut(ContactIn):
 
 class ContactsImportIn(BaseModel):
     items: list[ContactIn] = Field(min_length=1, max_length=30)
+    source: Literal["pegado", "web"] = Field("pegado", description="De dónde salieron: texto pegado o su sitio web.")
+
+
+class WebContactsIn(BaseModel):
+    url: Optional[str] = Field(None, max_length=500, description="Vacío = su web de Maps o la que tenga cargada.")
+
+
+class WebContactsOut(BaseModel):
+    url: str = Field(..., description="La página que se leyó (después de redirecciones).")
+    pages: int = Field(..., description="Cuántas páginas del sitio se leyeron.")
+    contacts: list[ContactParsedOut]
 
 
 class ContactsImportOut(BaseModel):

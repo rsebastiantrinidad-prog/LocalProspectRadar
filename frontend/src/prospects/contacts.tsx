@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { api, type Contact, type ContactKind, type Lead, type ParsedContact } from "../api";
 import { plural } from "../format";
 
-// Otros contactos del prospecto (además del teléfono de Maps): mails, teléfonos, WhatsApp y redes. Se cargan a mano o
-// pegando el texto de su página (por ejemplo la caja "Detalles" de Facebook): la API lo lee y propone qué sumar.
+// Otros contactos del prospecto (además del teléfono de Maps): mails, teléfonos, WhatsApp y redes. Se cargan a mano,
+// pegando el texto de su página (por ejemplo la caja "Detalles" de Facebook) o buscando en su sitio web propio: en los
+// dos últimos casos la API propone qué sumar y el usuario elige.
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -34,6 +35,27 @@ export function whatsappDigits(value: string): string | null {
   return d.length === 10 ? `549${d}` : null;
 }
 
+const SOCIAL = /(^|\.)(facebook\.com|fb\.com|instagram\.com|wa\.me|whatsapp\.com|linktr\.ee|tiktok\.com)$/i;
+
+/** Su sitio propio, si tiene: la web de Maps (si no es una red social) o la primera web cargada a mano. */
+export function siteOf(lead: Lead): string | null {
+  const web = lead.raw_website;
+  if (web && (lead.website_type === "custom_domain" || lead.website_type === "aggregator")) {
+    try {
+      if (!SOCIAL.test(new URL(web).hostname)) return web;
+    } catch { /* link raro: se prueba con los cargados a mano */ }
+  }
+  return lead.contacts?.find((c) => c.kind === "web")?.value ?? null;
+}
+
+export function siteName(url: string): string {
+  try {
+    return new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
 function link(url: string): string {
   return /^https?:\/\//i.test(url) ? url : `https://${url}`;
 }
@@ -55,10 +77,111 @@ export function contactActions(c: Contact): { label: string; href: string }[] {
   }
 }
 
+/** Lo que se encontró (en un texto pegado o en su web), para elegir qué sumar. Lo que ya estaba no se puede elegir. */
+function ChooseContacts({ lead, found, source, empty, onDone, onBack, onCancel }: {
+  lead: Lead;
+  found: ParsedContact[];
+  source: "pegado" | "web";
+  empty: string;                                     // qué decir si no hay nada
+  onDone: (added: number) => void;
+  onBack?: () => void;
+  onCancel: () => void;
+}) {
+  const [chosen, setChosen] = useState<Set<number>>(() => new Set(found.map((c, i) => (c.exists ? -1 : i)).filter((i) => i >= 0)));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save() {
+    setBusy(true);
+    setError(null);
+    try {
+      const items = found.filter((_, i) => chosen.has(i)).map(({ kind, value, label }) => ({ kind, value, label }));
+      const result = await api.importContacts(lead.id, items, source);
+      onDone(result.added);
+    } catch (e) {
+      setError(errorText(e));
+      setBusy(false);
+    }
+  }
+
+  if (found.length === 0) {
+    return (
+      <>
+        <span className="small">{empty}</span>
+        <span className="row" style={{ gap: 6 }}>
+          {onBack && <button type="button" className="btn btn-secondary btn-sm" onClick={onBack}>Probar con otro texto</button>}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onCancel}>Cerrar</button>
+        </span>
+      </>
+    );
+  }
+  return (
+    <>
+      <span className="small">Encontré {plural(found.length, "dato", "datos")}. Elegí cuáles sumar:</span>
+      <ul className="contact-found">
+        {found.map((c, i) => (
+          <li key={`${c.kind}-${c.value}`}>
+            <label className="check small">
+              <input type="checkbox" checked={chosen.has(i)} disabled={c.exists || busy}
+                onChange={(e) => setChosen((prev) => {
+                  const next = new Set(prev);
+                  if (e.target.checked) next.add(i); else next.delete(i);
+                  return next;
+                })} />
+              <span className="contact-kind">{CONTACT_KINDS[c.kind].label}</span>
+              <span>{c.value}</span>
+              {c.exists && <span className="faint">(ya está)</span>}
+            </label>
+          </li>
+        ))}
+      </ul>
+      <span className="row" style={{ gap: 6 }}>
+        <button type="button" className="btn btn-primary btn-sm" disabled={chosen.size === 0 || busy} onClick={save}>
+          {busy ? "Guardando…" : `Sumar ${chosen.size}`}
+        </button>
+        {onBack && <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={onBack}>Volver</button>}
+        <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={onCancel}>Cancelar</button>
+      </span>
+      {error && <span className="field-error" role="alert">{error}</span>}
+    </>
+  );
+}
+
+function WebPanel({ lead, site, onDone, onCancel }: { lead: Lead; site: string; onDone: (added: number) => void; onCancel: () => void }) {
+  const [result, setResult] = useState<{ url: string; pages: number; contacts: ParsedContact[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    api.contactsFromWeb(lead.id)
+      .then((r) => alive && setResult(r))
+      .catch((e) => alive && setError(errorText(e)));
+    return () => { alive = false; };
+  }, [lead.id]);
+
+  return (
+    <div className="contact-paste" role="group" aria-label="Buscar en su web">
+      {error ? (
+        <>
+          <span className="field-error" role="alert">{error}</span>
+          <span className="row"><button type="button" className="btn btn-ghost btn-sm" onClick={onCancel}>Cerrar</button></span>
+        </>
+      ) : result == null ? (
+        <span className="small muted" role="status">Buscando en {siteName(site)}… (inicio y páginas de contacto)</span>
+      ) : (
+        <>
+          <span className="hint">Leí {plural(result.pages, "página", "páginas")} de {siteName(result.url)}.</span>
+          <ChooseContacts lead={lead} found={result.contacts} source="web" onDone={onDone} onCancel={onCancel}
+            empty="No encontré mails ni otros datos de contacto publicados en su web. Probá mirando su página a mano o pegando sus datos." />
+        </>
+      )}
+    </div>
+  );
+}
+
 function PastePanel({ lead, onDone, onCancel }: { lead: Lead; onDone: (added: number) => void; onCancel: () => void }) {
   const [text, setText] = useState("");
   const [found, setFound] = useState<ParsedContact[] | null>(null);
-  const [chosen, setChosen] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -66,26 +189,10 @@ function PastePanel({ lead, onDone, onCancel }: { lead: Lead; onDone: (added: nu
     setBusy(true);
     setError(null);
     try {
-      const items = await api.parseContacts(lead.id, text);
-      setFound(items);
-      setChosen(new Set(items.map((c, i) => (c.exists ? -1 : i)).filter((i) => i >= 0)));
+      setFound(await api.parseContacts(lead.id, text));
     } catch (e) {
       setError(errorText(e));
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function save() {
-    if (!found) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const items = found.filter((_, i) => chosen.has(i)).map(({ kind, value, label }) => ({ kind, value, label }));
-      const result = await api.importContacts(lead.id, items);
-      onDone(result.added);
-    } catch (e) {
-      setError(errorText(e));
       setBusy(false);
     }
   }
@@ -108,41 +215,9 @@ function PastePanel({ lead, onDone, onCancel }: { lead: Lead; onDone: (added: nu
             <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={onCancel}>Cancelar</button>
           </span>
         </>
-      ) : found.length === 0 ? (
-        <>
-          <span className="small">No encontré mails, teléfonos ni redes en ese texto.</span>
-          <span className="row" style={{ gap: 6 }}>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setFound(null)}>Probar con otro texto</button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onCancel}>Cerrar</button>
-          </span>
-        </>
       ) : (
-        <>
-          <span className="small">Encontré {plural(found.length, "dato", "datos")}. Elegí cuáles sumar:</span>
-          <ul className="contact-found">
-            {found.map((c, i) => (
-              <li key={`${c.kind}-${c.value}`}>
-                <label className="check small">
-                  <input type="checkbox" checked={chosen.has(i)} disabled={c.exists || busy}
-                    onChange={(e) => setChosen((prev) => {
-                      const next = new Set(prev);
-                      if (e.target.checked) next.add(i); else next.delete(i);
-                      return next;
-                    })} />
-                  <span className="contact-kind">{CONTACT_KINDS[c.kind].label}</span>
-                  <span>{c.value}</span>
-                  {c.exists && <span className="faint">(ya está)</span>}
-                </label>
-              </li>
-            ))}
-          </ul>
-          <span className="row" style={{ gap: 6 }}>
-            <button type="button" className="btn btn-primary btn-sm" disabled={chosen.size === 0 || busy} onClick={save}>
-              {busy ? "Guardando…" : `Sumar ${chosen.size}`}
-            </button>
-            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setFound(null)}>Volver</button>
-          </span>
-        </>
+        <ChooseContacts lead={lead} found={found} source="pegado" onDone={onDone} onBack={() => setFound(null)} onCancel={onCancel}
+          empty="No encontré mails, teléfonos ni redes en ese texto." />
       )}
       {error && <span className="field-error" role="alert">{error}</span>}
     </div>
@@ -195,9 +270,10 @@ function AddForm({ lead, onDone, onCancel }: { lead: Lead; onDone: () => void; o
 }
 
 export function ContactsSection({ lead, onSaved }: { lead: Lead; onSaved: (lead: Lead) => void }) {
-  const [mode, setMode] = useState<"add" | "paste" | null>(null);
+  const [mode, setMode] = useState<"add" | "paste" | "web" | null>(null);
   const [note, setNote] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const contacts = lead.contacts ?? [];
+  const site = siteOf(lead);
 
   async function refresh(text?: string) {
     setMode(null);
@@ -242,12 +318,20 @@ export function ContactsSection({ lead, onSaved }: { lead: Lead; onSaved: (lead:
         </ul>
       ) : mode == null && <span className="small faint">Solo el teléfono de Maps. Sumá mails, WhatsApp o redes.</span>}
       {mode === "add" && <AddForm lead={lead} onDone={() => refresh("Contacto agregado.")} onCancel={() => setMode(null)} />}
+      {mode === "web" && site && (
+        <WebPanel lead={lead} site={site} onCancel={() => setMode(null)}
+          onDone={(added) => refresh(added ? `Se ${added === 1 ? "sumó 1 contacto" : `sumaron ${added} contactos`} de su web.` : "No había nada nuevo para sumar.")} />
+      )}
       {mode === "paste" && (
         <PastePanel lead={lead} onCancel={() => setMode(null)}
           onDone={(added) => refresh(added ? `Se ${added === 1 ? "sumó 1 contacto" : `sumaron ${added} contactos`}.` : "No había nada nuevo para sumar.")} />
       )}
       {mode == null && (
         <span className="row" style={{ gap: 6 }}>
+          {site && (
+            <button type="button" className="btn btn-secondary btn-sm" title={`Lee ${siteName(site)}: inicio y páginas de contacto`}
+              onClick={() => { setNote(null); setMode("web"); }}>Buscar mail en su web</button>
+          )}
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setNote(null); setMode("paste"); }}>Pegar datos de su página</button>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setNote(null); setMode("add"); }}>＋ Agregar a mano</button>
         </span>

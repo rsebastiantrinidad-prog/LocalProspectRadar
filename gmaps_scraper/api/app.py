@@ -19,6 +19,7 @@ from gmaps_scraper.api.deep import DeepRunner, load_sector_rows, register_deep_r
 from gmaps_scraper.api.import_runner import ImportCommandBuilder, PlaceImportError, default_import_command, run_import
 from gmaps_scraper.api.runner import SearchRunner
 from gmaps_scraper.pipeline.contacts import clean_contact, extract_contacts
+from gmaps_scraper.pipeline.site_contacts import PageFetcher, SiteError, find_site_contacts, http_page, is_social
 from gmaps_scraper.proc import CommandBuilder, default_command
 from gmaps_scraper.api.schemas import (
     ContactIn,
@@ -27,6 +28,8 @@ from gmaps_scraper.api.schemas import (
     ContactParseIn,
     ContactsImportIn,
     ContactsImportOut,
+    WebContactsIn,
+    WebContactsOut,
     IdsIn,
     ImportPlaceIn,
     ListDeletedOut,
@@ -126,6 +129,14 @@ def _log_files(log_dir: Path) -> list[Path]:
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def site_of(prospect: dict) -> Optional[str]:
+    """Su sitio propio: la web de Maps si no es una red social, o la primera web cargada a mano."""
+    web = prospect.get("raw_website")
+    if web and prospect.get("website_type") in ("custom_domain", "aggregator") and not is_social(web):
+        return web
+    return next((c["value"] for c in prospect.get("contacts") or [] if c["kind"] == "web"), None)
+
+
 def create_app(
     db_path: Path | str = DEFAULT_DB_PATH,
     runs_dir: Path | str = RUNS_DIR,
@@ -139,6 +150,7 @@ def create_app(
     poll_s: float = 0.4,
     deep_engine_factory: Callable[..., DeepAnalysis] = DeepAnalysis,
     public_fetch: Fetcher = http_get,
+    web_fetch: PageFetcher = http_page,
 ) -> FastAPI:
     db_path, log_dir, frontend_dir = Path(db_path), Path(log_dir), Path(frontend_dir)
     deep_store = DeepStore(db_path.parent / DEEP_DB_PATH.name)  # junto a leads.db
@@ -660,10 +672,30 @@ def create_app(
         """Suma los contactos elegidos (los que ya estaban se saltean)."""
         with open_db() as db:
             try:
-                result = db.add_contacts(lead_id, [i.model_dump() for i in body.items])
+                result = db.add_contacts(lead_id, [i.model_dump() for i in body.items], source=body.source)
                 return {**result, "contacts": db.contacts(lead_id)}
             except LookupError as exc:
                 raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/prospects/{lead_id}/contacts/from-web", response_model=WebContactsOut, tags=["prospectos"])
+    def prospect_contacts_from_web(lead_id: str, body: WebContactsIn) -> dict:
+        """Lee su sitio web (inicio y hasta 3 páginas de contacto, respetando su robots.txt) y devuelve los mails,
+        teléfonos de enlaces, WhatsApp y redes que encuentra, marcando los que ya están. No guarda nada: los
+        elegidos se suman con `contacts/import` y `source: web`."""
+        with open_db() as db:
+            prospect = db.get_prospect(lead_id)
+            if prospect is None:
+                raise HTTPException(404, "Ese negocio no está en Mis prospectos")
+            known = db.known_contact_keys(lead_id)
+        url = (body.url or "").strip() or site_of(prospect)
+        if not url:
+            raise HTTPException(422, "No tiene un sitio web propio cargado")
+        try:
+            result = find_site_contacts(url, web_fetch)
+        except SiteError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        contacts = [{**c, "exists": clean_contact(c["kind"], c["value"])[1] in known} for c in result["contacts"]]
+        return {**result, "contacts": contacts}
 
     @app.get("/api/prospects/{lead_id}/notes", response_model=list[NoteOut], tags=["prospectos"])
     def prospect_notes(lead_id: str) -> list[dict]:

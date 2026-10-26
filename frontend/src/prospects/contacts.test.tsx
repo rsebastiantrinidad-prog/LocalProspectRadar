@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Contact, Lead } from "../api";
 import { App } from "../App";
 import { mockApi } from "../test-utils";
-import { contactActions, whatsappDigits } from "./contacts";
+import { contactActions, siteOf, whatsappDigits } from "./contacts";
 import { matchesQuery } from "./search";
 
 function prospect(id: string, name: string, extra: Partial<Lead> = {}): Lead {
@@ -39,6 +39,14 @@ describe("contactos: lógica", () => {
     expect(contactActions(contact(1, "instagram", "@endo.dorrego"))[0].href).toBe("https://instagram.com/endo.dorrego");
     expect(contactActions(contact(1, "web", "ferre.com.ar"))[0].href).toBe("https://ferre.com.ar");
     expect(contactActions(contact(1, "other", "algo"))).toEqual([]);
+  });
+
+  it("su sitio propio: la web de Maps si no es una red social, o la que se cargó a mano", () => {
+    expect(siteOf(prospect("a", "X", { raw_website: "https://ferresur.com.ar", website_type: "custom_domain" }))).toBe("https://ferresur.com.ar");
+    expect(siteOf(prospect("a", "X", { raw_website: "https://ferresur.mitiendanube.com", website_type: "aggregator" }))).toBe("https://ferresur.mitiendanube.com");
+    expect(siteOf(prospect("a", "X"))).toBeNull(); // Facebook no es su sitio
+    expect(siteOf(prospect("a", "X", { contacts: [contact(1, "web", "ferresur.com.ar")] }))).toBe("ferresur.com.ar");
+    expect(siteOf(prospect("a", "X", { raw_website: null, website_type: "none" }))).toBeNull();
   });
 
   it("el buscador encuentra por mail, por usuario y por los dígitos de otro teléfono", () => {
@@ -108,11 +116,67 @@ describe("contactos en la ficha", () => {
 
     expect(await screen.findByText("Se sumó 1 contacto.")).toBeInTheDocument();
     expect(calls.find((c) => c.path === "/api/prospects/a/contacts/import")?.body)
-      .toEqual({ items: [{ kind: "email", value: "ecoralinfo@gmail.com", label: null }] });
+      .toEqual({ items: [{ kind: "email", value: "ecoralinfo@gmail.com", label: null }], source: "pegado" });
     const item = screen.getByRole("listitem", { name: "Mail ecoralinfo@gmail.com" });
     expect(within(item).getByRole("link", { name: "Escribir" })).toHaveAttribute("href", "mailto:ecoralinfo@gmail.com");
     // la tarjeta avisa que ya tiene mail
     await waitFor(() => expect(within(screen.getByRole("button", { name: "Abrir Odontología Dorrego" })).getByText("✉ mail")).toBeInTheDocument());
+  });
+
+  it("buscar mail en su web: muestra lo que encontró en el sitio y suma lo elegido como de la web", async () => {
+    const user = userEvent.setup();
+    let current = prospect("w", "Ferretería Sur", { raw_website: "https://ferresur.com.ar", website_type: "custom_domain" });
+    const calls = mockApi({
+      "GET /api/integrations": () => ({ json: { apify: { configured: true }, groq: { configured: true, model: null } } }),
+      "GET /api/prospect-lists": () => ({ json: [] }),
+      "GET /api/prospects": () => ({ json: [current, prospect("s", "Solo Facebook")] }),
+      "GET /api/prospects/w": () => ({ json: current }),
+      "GET /api/prospects/w/notes": () => ({ json: [] }),
+      "GET /api/prospects/w/events": () => ({ json: [] }),
+      "GET /api/prospects/s/notes": () => ({ json: [] }),
+      "GET /api/prospects/s/events": () => ({ json: [] }),
+      "POST /api/prospects/w/contacts/from-web": () => ({ json: { url: "https://ferresur.com.ar/", pages: 3, contacts: [
+        { kind: "email", value: "info@ferresur.com.ar", label: null, exists: false },
+        { kind: "instagram", value: "@ferresur", label: null, exists: false },
+      ] } }),
+      "POST /api/prospects/w/contacts/import": (body) => {
+        const items = (body as { items: { kind: Contact["kind"]; value: string }[] }).items;
+        current = { ...current, contacts: items.map((c, i) => ({ ...contact(i + 1, c.kind, c.value), source: "web" })) };
+        return { json: { added: items.length, skipped: 0, contacts: current.contacts } };
+      },
+    });
+    render(<App />);
+    // sin sitio propio no aparece el botón
+    await user.click(await screen.findByRole("button", { name: "Abrir Solo Facebook" }));
+    expect(await screen.findByRole("button", { name: "Pegar datos de su página" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Buscar mail en su web" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Abrir Ferretería Sur" }));
+    await user.click(await screen.findByRole("button", { name: "Buscar mail en su web" }));
+    const panel = screen.getByRole("group", { name: "Buscar en su web" });
+    expect(await within(panel).findByText("Leí 3 páginas de ferresur.com.ar.")).toBeInTheDocument();
+    await user.click(within(panel).getByRole("button", { name: "Sumar 2" }));
+    expect(await screen.findByText("Se sumaron 2 contactos de su web.")).toBeInTheDocument();
+    expect(calls.find((c) => c.path === "/api/prospects/w/contacts/import")?.body).toEqual({
+      items: [{ kind: "email", value: "info@ferresur.com.ar", label: null }, { kind: "instagram", value: "@ferresur", label: null }],
+      source: "web" });
+  });
+
+  it("si su web no se puede leer, lo dice", async () => {
+    const user = userEvent.setup();
+    const current = prospect("w", "Ferretería Sur", { raw_website: "https://ferresur.com.ar", website_type: "custom_domain" });
+    mockApi({
+      "GET /api/integrations": () => ({ json: { apify: { configured: true }, groq: { configured: true, model: null } } }),
+      "GET /api/prospect-lists": () => ({ json: [] }),
+      "GET /api/prospects": () => ({ json: [current] }),
+      "GET /api/prospects/w/notes": () => ({ json: [] }),
+      "GET /api/prospects/w/events": () => ({ json: [] }),
+      "POST /api/prospects/w/contacts/from-web": () => ({ status: 422, json: { detail: "No pude abrir el sitio (no responde o tardó demasiado)" } }),
+    });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Abrir Ferretería Sur" }));
+    await user.click(await screen.findByRole("button", { name: "Buscar mail en su web" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("No pude abrir el sitio");
   });
 
   it("agregar a mano (con de quién es), ver el error si está repetido y quitarlo", async () => {

@@ -6,6 +6,7 @@ openpyxl>=3.1
 tldextract>=5.1
 streamlit>=1.40
 fastapi>=0.115
+httpx>=0.27  # datos públicos y búsqueda de contactos en sitios web
 uvicorn>=0.30
 # Opcional: evasión básica de fingerprinting (se detecta automáticamente si está instalado)
 # playwright-stealth>=2.0

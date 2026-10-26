@@ -571,8 +571,11 @@ export const api = {
   // lee un texto pegado (no guarda nada) y suma los elegidos
   parseContacts: (id: string, text: string) =>
     request<ParsedContact[]>(`/api/prospects/${encodeURIComponent(id)}/contacts/parse`, post({ text })),
-  importContacts: (id: string, items: ContactDraft[]) =>
-    request<{ added: number; skipped: number; contacts: Contact[] }>(`/api/prospects/${encodeURIComponent(id)}/contacts/import`, post({ items })),
+  importContacts: (id: string, items: ContactDraft[], source: "pegado" | "web" = "pegado") =>
+    request<{ added: number; skipped: number; contacts: Contact[] }>(`/api/prospects/${encodeURIComponent(id)}/contacts/import`, post({ items, source })),
+  // lee su sitio web (inicio y páginas de contacto) y devuelve lo que encuentra, sin guardar
+  contactsFromWeb: (id: string, url?: string | null) =>
+    request<{ url: string; pages: number; contacts: ParsedContact[] }>(`/api/prospects/${encodeURIComponent(id)}/contacts/from-web`, post({ url: url ?? null })),
   prospectNotes: (id: string) => request<ProspectNote[]>(`/api/prospects/${encodeURIComponent(id)}/notes`),
   addNote: (id: string, text: string) => request<ProspectNote>(`/api/prospects/${encodeURIComponent(id)}/notes`, post({ text })),
   editNote: (id: string, noteId: number, text: string) =>
