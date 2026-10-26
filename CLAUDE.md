@@ -56,7 +56,8 @@ búsqueda, una importación o un relevamiento del sector en curso, lo otro respo
     `pipeline/contacts.py`, sin visitar páginas; "buscar en su web" es `pipeline/site_contacts.py`: pocas páginas del
     sitio propio, robots.txt respetado, solo hosts públicos, y en los tests se inyecta `web_fetch` en `create_app`);
   - las listas (`prospect_lists`; cada prospecto está en una sola, `leads.list_id`) y las columnas del tablero de
-    cada lista (`prospect_stages`).
+    cada lista (`prospect_stages`) y sus mensajes guardados (`list_templates`; las `{variables}` las completa el
+    frontend en `prospects/templates.tsx`).
 - `deep.db` (`deep/store.py`): reseñas compradas, problemas clasificados, grupos de etiquetas, corridas y uso de
   Groq.
 - `sector.db`: los negocios que releva el análisis del sector, separados de las búsquedas de prospectos.

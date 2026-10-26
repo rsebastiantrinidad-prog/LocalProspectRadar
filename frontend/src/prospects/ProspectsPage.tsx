@@ -13,6 +13,7 @@ import { removeWarning } from "./remove";
 import { matchesQuery } from "./search";
 import { QUADRANT_ORDER, QUADRANTS, QuadrantChip } from "./score";
 import { ColumnsDialog, useCollapsed } from "./stages";
+import { TemplatesDialog } from "./templates";
 import { daysSince, entryOf, mergedStages, STATUSES, stagesOf } from "./statuses";
 
 function errorText(e: unknown): string {
@@ -83,6 +84,7 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
   const [editing, setEditing] = useState<ProspectList | "new" | null>(null);
   const [deleting, setDeleting] = useState<ProspectList | null>(null);
   const [columnsOpen, setColumnsOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [dragging, setDragging] = useState<Lead | null>(null);
   const { lists } = useLists();
   const active = listId != null ? lists?.find((l) => l.id === listId) ?? null : null;
@@ -228,6 +230,10 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
       {active && (
         <div className="list-head">
           <span className={`small ${active.description ? "muted" : "faint"}`}>{active.description ?? "Sin descripción."}</span>
+          <button className="btn btn-ghost btn-sm" onClick={() => setTemplatesOpen(true)}
+            title="Mensajes guardados de esta lista, para WhatsApp o mail">
+            Mensajes{active.templates?.length ? ` · ${active.templates.length}` : ""}
+          </button>
           <button className="btn btn-ghost btn-sm" onClick={() => setColumnsOpen(true)}
             title="Ordenar, renombrar, agregar o borrar las columnas de esta lista">Columnas</button>
           <button className="btn btn-ghost btn-sm" onClick={() => setEditing(active)}>Editar lista</button>
@@ -346,6 +352,9 @@ export function ProspectsPage({ go, onlyFollowUps = false, listId = null }: {
         <ListDialog list={editing === "new" ? undefined : editing} onClose={() => setEditing(null)}
           onSaved={(l) => { const created = editing === "new"; setEditing(null); if (created) go("prospectos", l.id); }}
           onDelete={editing !== "new" ? () => { setDeleting(editing); setEditing(null); } : undefined} />
+      )}
+      {templatesOpen && active && (
+        <TemplatesDialog list={active} lists={lists ?? []} onClose={() => setTemplatesOpen(false)} />
       )}
       {columnsOpen && active && (
         <ColumnsDialog list={active} counts={stageCounts} onClose={() => setColumnsOpen(false)}

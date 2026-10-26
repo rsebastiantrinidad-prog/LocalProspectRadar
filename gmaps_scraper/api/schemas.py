@@ -414,6 +414,44 @@ class StageOut(BaseModel):
     count: int = 0
 
 
+TemplateChannel = Literal["whatsapp", "email", "both"]
+
+
+class TemplateOut(BaseModel):
+    id: int
+    list_id: int
+    name: str
+    channel: TemplateChannel
+    subject: Optional[str] = None
+    body: str
+    position: int = 0
+    created_at: str
+    updated_at: Optional[str] = None
+
+
+class TemplateIn(BaseModel):
+    name: str = Field(..., max_length=60)
+    channel: TemplateChannel = "whatsapp"
+    subject: Optional[str] = Field(None, max_length=150, description="Asunto, si va por mail.")
+    body: str = Field(..., max_length=4000, description="Puede llevar {nombre}, {rubro}, {direccion}, {rating}, {reseñas}, {propuesta}, {mi_nombre}, {mi_empresa}.")
+
+
+class TemplateUpdateIn(BaseModel):
+    name: Optional[str] = Field(None, max_length=60)
+    channel: Optional[TemplateChannel] = None
+    subject: Optional[str] = Field(None, max_length=150, description="Vacío = sin asunto.")
+    body: Optional[str] = Field(None, max_length=4000)
+
+
+class TemplateOrderIn(BaseModel):
+    ids: list[int] = Field(min_length=1)
+
+
+class TemplateCopyIn(BaseModel):
+    from_list_id: int
+    ids: Optional[list[int]] = Field(None, description="Cuáles copiar. Vacío = todos.")
+
+
 class ProspectListOut(BaseModel):
     id: int
     name: str
@@ -422,16 +460,23 @@ class ProspectListOut(BaseModel):
     created_at: str
     count: int = 0
     stages: list[StageOut] = Field(default_factory=list, description="Las columnas de su tablero, en orden.")
+    templates: list[TemplateOut] = Field(default_factory=list, description="Sus mensajes guardados, en orden.")
+
+
+class TemplatesCopiedOut(BaseModel):
+    copied: int
+    skipped: int
+    list: ProspectListOut
 
 
 class ProspectListIn(BaseModel):
     name: str = Field(..., max_length=60)
-    description: Optional[str] = Field(None, max_length=300)
+    description: Optional[str] = Field(None, max_length=1000)
 
 
 class ProspectListUpdateIn(BaseModel):
     name: Optional[str] = Field(None, max_length=60)
-    description: Optional[str] = Field(None, max_length=300, description="Vacío = sin descripción.")
+    description: Optional[str] = Field(None, max_length=1000, description="Vacío = sin descripción.")
 
 
 class MoveIn(IdsIn):

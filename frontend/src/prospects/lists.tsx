@@ -127,7 +127,7 @@ export function ListDialog({ list, onClose, onSaved, onDelete }: {
           </div>
           <div className="field">
             <label htmlFor="list-description">Descripción <span className="faint">(opcional)</span></label>
-            <textarea id="list-description" className="input textarea" rows={2} maxLength={300} value={description}
+            <textarea id="list-description" className="input textarea" rows={3} maxLength={1000} value={description}
               disabled={saving} onChange={(e) => setDescription(e.target.value)} />
           </div>
           {error && <span className="field-error" role="alert">{error}</span>}

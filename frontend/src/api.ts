@@ -139,6 +139,29 @@ export interface BoardStage {
   count: number;
 }
 
+// Un mensaje guardado de una lista (para WhatsApp o mail). El texto puede llevar {nombre}, {rubro}, etc., que se
+// completan con los datos del prospecto al usarlo.
+export type TemplateChannel = "whatsapp" | "email" | "both";
+
+export interface ListTemplate {
+  id: number;
+  list_id: number;
+  name: string;
+  channel: TemplateChannel;
+  subject: string | null;
+  body: string;
+  position: number;
+  created_at: string;
+  updated_at: string | null;
+}
+
+export interface TemplateDraft {
+  name: string;
+  channel: TemplateChannel;
+  subject: string;
+  body: string;
+}
+
 // Listas (solapas) de Mis prospectos: cada prospecto está en una sola.
 export interface ProspectList {
   id: number;
@@ -148,6 +171,7 @@ export interface ProspectList {
   created_at: string;
   count: number;
   stages?: BoardStage[];           // sus columnas, en orden
+  templates?: ListTemplate[];      // sus mensajes guardados, en orden
 }
 
 // Lo que ya estaba guardado en otra lista y no se mudó (para preguntar si moverlo).
@@ -601,6 +625,18 @@ export const api = {
       opts.move_to != null ? { move_to: String(opts.move_to) } : { delete_prospects: String(!!opts.delete_prospects) })}`,
     { method: "DELETE" }),
   moveProspects: (ids: string[], list_id: number) => request<{ moved: number }>("/api/prospects/move", post({ ids, list_id })),
+  // mensajes guardados de una lista: cada cambio devuelve la lista con sus mensajes
+  createTemplate: (listId: number, body: TemplateDraft) =>
+    request<ProspectList>(`/api/prospect-lists/${listId}/templates`, post(body)),
+  updateTemplate: (listId: number, templateId: number, body: Partial<TemplateDraft>) =>
+    request<ProspectList>(`/api/prospect-lists/${listId}/templates/${templateId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteTemplate: (listId: number, templateId: number) =>
+    request<ProspectList>(`/api/prospect-lists/${listId}/templates/${templateId}`, { method: "DELETE" }),
+  reorderTemplates: (listId: number, ids: number[]) =>
+    request<ProspectList>(`/api/prospect-lists/${listId}/templates/order`, { method: "PUT", body: JSON.stringify({ ids }) }),
+  copyTemplates: (listId: number, fromListId: number, ids?: number[]) =>
+    request<{ copied: number; skipped: number; list: ProspectList }>(`/api/prospect-lists/${listId}/templates/copy`,
+      post({ from_list_id: fromListId, ids: ids ?? null })),
   // columnas del tablero de una lista: cada cambio devuelve la lista con sus columnas
   createStage: (listId: number, body: { label: string; color?: string; open?: boolean }) =>
     request<ProspectList>(`/api/prospect-lists/${listId}/stages`, post(body)),

@@ -56,6 +56,11 @@ from gmaps_scraper.api.schemas import (
     StageOrderIn,
     StageUpdateIn,
     StatsOut,
+    TemplateCopyIn,
+    TemplateIn,
+    TemplateOrderIn,
+    TemplatesCopiedOut,
+    TemplateUpdateIn,
     ZonePreviewIn,
 )
 from gmaps_scraper.config import (
@@ -537,6 +542,44 @@ def create_app(
                 raise HTTPException(404, str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
+
+    # ------------------------------------------------------------------ mensajes guardados de cada lista
+
+    def _template_call(list_id: int, action: Callable[[LeadDatabase], object]) -> dict:
+        with open_db() as db:
+            try:
+                action(db)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return db.get_list(list_id)
+
+    @app.post("/api/prospect-lists/{list_id}/templates", response_model=ProspectListOut, status_code=201,
+              tags=["prospectos"])
+    def create_template(list_id: int, body: TemplateIn) -> dict:
+        """Guarda un mensaje en la lista (al final). Devuelve la lista con sus mensajes."""
+        return _template_call(list_id, lambda db: db.create_template(list_id, body.name, body.body, body.channel, body.subject))
+
+    @app.put("/api/prospect-lists/{list_id}/templates/order", response_model=ProspectListOut, tags=["prospectos"])
+    def reorder_templates(list_id: int, body: TemplateOrderIn) -> dict:
+        return _template_call(list_id, lambda db: db.reorder_templates(list_id, body.ids))
+
+    @app.post("/api/prospect-lists/{list_id}/templates/copy", response_model=TemplatesCopiedOut, tags=["prospectos"])
+    def copy_templates(list_id: int, body: TemplateCopyIn) -> dict:
+        """Copia mensajes de otra lista (todos o los elegidos). Los que ya están iguales se saltean."""
+        result: dict = {}
+        current = _template_call(list_id, lambda db: result.update(db.copy_templates(list_id, body.from_list_id, body.ids)))
+        return {**result, "list": current}
+
+    @app.patch("/api/prospect-lists/{list_id}/templates/{template_id}", response_model=ProspectListOut, tags=["prospectos"])
+    def update_template(list_id: int, template_id: int, body: TemplateUpdateIn) -> dict:
+        return _template_call(list_id, lambda db: db.update_template(
+            list_id, template_id, name=body.name, channel=body.channel, subject=body.subject, body=body.body))
+
+    @app.delete("/api/prospect-lists/{list_id}/templates/{template_id}", response_model=ProspectListOut, tags=["prospectos"])
+    def delete_template(list_id: int, template_id: int) -> dict:
+        return _template_call(list_id, lambda db: db.delete_template(list_id, template_id))
 
     # ------------------------------------------------------------------ columnas del tablero de cada lista
 

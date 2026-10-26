@@ -11,6 +11,8 @@
   al pasar a listas, los que ya existían quedaron en "General" (antes se hace una copia de la base).
 - `prospect_contacts`: los contactos de cada prospecto (mails, teléfonos, WhatsApp, redes), cargados a mano o
   leídos de un texto pegado.
+- `list_templates`: los mensajes guardados de cada lista (para WhatsApp o mail), con datos del prospecto que se
+  completan al usarlos.
 - `prospect_stages`: las columnas del tablero de cada lista (nombre, color, orden, abierta o cerrada). El estado
   de un prospecto es la clave de una columna de su lista; las listas que ya existían recibieron las seis de
   siempre, con las mismas claves (antes se hace una copia de la base).
@@ -159,6 +161,21 @@ CREATE TABLE IF NOT EXISTS prospect_contacts (
 );
 CREATE INDEX IF NOT EXISTS idx_prospect_contacts_id ON prospect_contacts (id);
 
+-- Mensajes guardados de cada lista: plantillas para WhatsApp o mail. El texto puede llevar {{nombre}}, {{rubro}}, etc.,
+-- que se completan con los datos del prospecto al usarlo (eso lo hace la interfaz).
+CREATE TABLE IF NOT EXISTS list_templates (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    list_id    INTEGER NOT NULL,
+    name       TEXT NOT NULL,
+    channel    TEXT NOT NULL DEFAULT 'whatsapp',  -- whatsapp | email | both
+    subject    TEXT,                               -- asunto, si va por mail
+    body       TEXT NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_list_templates_list ON list_templates (list_id);
+
 -- Lo que se le asigna a mano a cada prospecto (mismo id que leads).
 CREATE TABLE IF NOT EXISTS prospect_meta (
     id           TEXT PRIMARY KEY,
@@ -200,6 +217,10 @@ _DEFAULT_LABELS = {key: label for key, label, *_ in DEFAULT_STAGES}
 STAGE_COLORS = ("#b48cff", "#ff9f5a", "#6fd38b", "#ff7fc0", "#e6d36a", "#5fc8e8",
                 "#93a1b8", "#6b9cff", "#f5c04a", "#22c7be", "#f26b6b", "#9ad7ff")
 MAX_STAGES = 12
+MAX_LIST_DESCRIPTION = 1000
+TEMPLATE_CHANNELS = ("whatsapp", "email", "both")
+MAX_TEMPLATES = 20
+MAX_TEMPLATE_BODY = 4000
 MAX_STAGE_LABEL = 30
 # Resultados de una búsqueda sin sitio propio (sin web, solo redes o agregador): lo que se prospecta.
 _NO_WEB_COUNT = ("COALESCE(SUM(CASE WHEN rr.website_type IN ("
@@ -614,6 +635,9 @@ class LeadDatabase:
                 if list_id == current["id"]:  # sin estado (o con uno que la lista no tiene): se ven en la de entrada
                     (by_key.get(status) or _entry_stage(stages))["count"] += n
             current["stages"] = stages
+        templates = self._template_map()
+        for current in lists:
+            current["templates"] = templates.get(current["id"], [])
         return lists
 
     def get_list(self, list_id: int) -> Optional[dict]:
@@ -629,7 +653,7 @@ class LeadDatabase:
             if clash:
                 raise ValueError(f"Ya hay una lista que se llama «{name}»")
         if description is not None:
-            description = description.strip()[:300] or None
+            description = description.strip()[:MAX_LIST_DESCRIPTION] or None
         return name, description
 
     def create_list(self, name: str, description: Optional[str] = None) -> dict:
@@ -723,7 +747,113 @@ class LeadDatabase:
         with self.conn:
             self.conn.execute("DELETE FROM prospect_lists WHERE id = ?", (list_id,))
             self.conn.execute("DELETE FROM prospect_stages WHERE list_id = ?", (list_id,))
+            self.conn.execute("DELETE FROM list_templates WHERE list_id = ?", (list_id,))
         return {"moved": moved, "deleted": deleted}
+
+    # ------------------------------------------------------------------ Mensajes guardados de cada lista
+
+    @staticmethod
+    def _template(row: sqlite3.Row) -> dict:
+        return {k: row[k] for k in ("id", "list_id", "name", "channel", "subject", "body", "position", "created_at", "updated_at")}
+
+    def _template_map(self) -> dict[int, list[dict]]:
+        out: dict[int, list[dict]] = {}
+        for r in self.conn.execute("SELECT * FROM list_templates ORDER BY list_id, position, id"):
+            out.setdefault(r["list_id"], []).append(self._template(r))
+        return out
+
+    def templates(self, list_id: int) -> list[dict]:
+        if self.conn.execute("SELECT 1 FROM prospect_lists WHERE id = ?", (list_id,)).fetchone() is None:
+            raise LookupError("No existe esa lista")
+        return self._template_map().get(list_id, [])
+
+    def _get_template(self, list_id: int, template_id: int) -> dict:
+        found = next((t for t in self.templates(list_id) if t["id"] == template_id), None)
+        if found is None:
+            raise LookupError("Esa lista no tiene ese mensaje")
+        return found
+
+    @staticmethod
+    def _clean_template(name: Optional[str], channel: Optional[str], subject: Optional[str], body: Optional[str]):
+        if name is not None:
+            name = " ".join(name.split())[:60]
+            if not name:
+                raise ValueError("El mensaje necesita un nombre")
+        if channel is not None and channel not in TEMPLATE_CHANNELS:
+            raise ValueError(f"Canal desconocido: '{channel}'")
+        if subject is not None:
+            subject = " ".join(subject.split())[:150] or None
+        if body is not None:
+            body = body.strip()
+            if not body:
+                raise ValueError("El mensaje está vacío")
+            if len(body) > MAX_TEMPLATE_BODY:
+                raise ValueError(f"El mensaje es muy largo (hasta {MAX_TEMPLATE_BODY} caracteres)")
+        return name, channel, subject, body
+
+    def create_template(self, list_id: int, name: str, body: str, channel: str = "whatsapp",
+                        subject: Optional[str] = None) -> dict:
+        current = self.templates(list_id)
+        if len(current) >= MAX_TEMPLATES:
+            raise ValueError(f"Hasta {MAX_TEMPLATES} mensajes por lista")
+        name, channel, subject, body = self._clean_template(name, channel, subject or "", body)
+        position = max((t["position"] for t in current), default=-1) + 1
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO list_templates (list_id, name, channel, subject, body, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (list_id, name, channel, subject, body, position, _now()))
+        return self._get_template(list_id, int(cur.lastrowid))
+
+    def update_template(self, list_id: int, template_id: int, name: Optional[str] = None, channel: Optional[str] = None,
+                        subject: Optional[str] = None, body: Optional[str] = None) -> dict:
+        """Cambia lo que se pase (None = no cambia). Un asunto vacío lo borra."""
+        self._get_template(list_id, template_id)
+        name, channel, subject_clean, body = self._clean_template(name, channel, subject, body)
+        changes = {k: v for k, v in (("name", name), ("channel", channel), ("body", body)) if v is not None}
+        if subject is not None:
+            changes["subject"] = subject_clean
+        if changes:
+            sets = ", ".join(f"{k} = ?" for k in changes)
+            with self.conn:
+                self.conn.execute(f"UPDATE list_templates SET {sets}, updated_at = ? WHERE id = ?",
+                                  [*changes.values(), _now(), template_id])
+        return self._get_template(list_id, template_id)
+
+    def delete_template(self, list_id: int, template_id: int) -> None:
+        self._get_template(list_id, template_id)
+        with self.conn:
+            self.conn.execute("DELETE FROM list_templates WHERE id = ?", (template_id,))
+
+    def reorder_templates(self, list_id: int, template_ids: list[int]) -> list[dict]:
+        current = self.templates(list_id)
+        if sorted(template_ids) != sorted(t["id"] for t in current):
+            raise ValueError("Mandá todos los mensajes de la lista, cada uno una vez, en el orden nuevo")
+        with self.conn:
+            self.conn.executemany("UPDATE list_templates SET position = ? WHERE id = ?",
+                                  [(i, t) for i, t in enumerate(template_ids)])
+        return self.templates(list_id)
+
+    def copy_templates(self, list_id: int, from_list_id: int, template_ids: Optional[list[int]] = None) -> dict:
+        """Copia mensajes de otra lista (todos, o los elegidos) al final de esta. Los que ya están iguales (mismo
+        nombre y texto) se saltean; si solo coincide el nombre, la copia lleva "(2)"."""
+        if list_id == from_list_id:
+            raise ValueError("Elegí otra lista para copiar sus mensajes")
+        source = self.templates(from_list_id)
+        current = self.templates(list_id)
+        if template_ids is not None:
+            source = [t for t in source if t["id"] in set(template_ids)]
+        copied = skipped = 0
+        for t in source:
+            if any(c["name"].casefold() == t["name"].casefold() and c["body"] == t["body"] for c in current):
+                skipped += 1
+                continue
+            names = {c["name"].casefold() for c in current}
+            name, n = t["name"], 2
+            while name.casefold() in names:
+                name, n = f"{t['name'][:55]} ({n})", n + 1
+            current.append(self.create_template(list_id, name, t["body"], t["channel"], t["subject"]))
+            copied += 1
+        return {"copied": copied, "skipped": skipped}
 
     # ------------------------------------------------------------------ Columnas del tablero (propias de cada lista)
 

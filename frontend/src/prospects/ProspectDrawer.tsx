@@ -334,7 +334,10 @@ export function ProspectDrawer({ lead, onClose, onMove, onSaved, onRemoved, tagS
           </div>
         </div>
       </aside>
-      {messageOpen && <MessageDialog lead={lead} onClose={() => setMessageOpen(false)} onLog={logMessage} />}
+      {messageOpen && (
+        <MessageDialog lead={lead} onClose={() => setMessageOpen(false)} onLog={logMessage}
+          templates={lists.find((l) => l.id === lead.list_id)?.templates ?? []} />
+      )}
     </>
   );
 }

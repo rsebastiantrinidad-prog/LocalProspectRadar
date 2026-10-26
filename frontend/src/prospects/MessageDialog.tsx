@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 
-import type { Lead } from "../api";
+import type { Lead, ListTemplate } from "../api";
 import { WEB } from "../search/web";
+import { whatsappDigits } from "./contacts";
 import {
   DEFAULT_SENDER, insights, proposalMessage, ratingText, rubro, shortName, suggestedMessage, whatsappNumber, whatsappUrl,
   type Sender,
 } from "./message";
+import { CHANNELS, fillTemplate } from "./templates";
 
 const SENDER_KEY = "lpr.sender";
 
@@ -24,13 +26,111 @@ const STEPS: { key: Step; label: string; note: string }[] = [
   { key: "proposal", label: "2 · Cuando responde", note: "Le pasé la propuesta." },
 ];
 
+/** El WhatsApp del prospecto: el que tenga cargado en sus contactos o, si no, su teléfono si es un celular seguro. */
+function whatsappOf(lead: Lead): string | null {
+  for (const c of lead.contacts ?? []) {
+    if (c.kind === "whatsapp") {
+      const n = whatsappDigits(c.value);
+      if (n) return n;
+    }
+  }
+  return whatsappNumber(lead);
+}
+
+// Un mensaje guardado de la lista, con los datos del prospecto ya puestos: se elige, se retoca y se manda.
+function ListMessage({ lead, templates, sender, onLog, setStatus }: {
+  lead: Lead;
+  templates: ListTemplate[];
+  sender: Sender;
+  onLog?: (note: string) => Promise<void>;
+  setStatus: (text: string | null) => void;
+}) {
+  const [id, setId] = useState(templates[0].id);
+  const template = templates.find((t) => t.id === id) ?? templates[0];
+  const body = useMemo(() => fillTemplate(template.body, lead, sender), [template, lead, sender]);
+  const subject = useMemo(() => (template.subject ? fillTemplate(template.subject, lead, sender) : null), [template, lead, sender]);
+  const [text, setText] = useState(body.text);
+  const [via, setVia] = useState<string | null>(null);
+  useEffect(() => { setText(body.text); setVia(null); }, [body.text]);
+  const missing = [...new Set([...body.missing, ...(subject?.missing ?? [])])];
+  const unknown = [...new Set([...body.unknown, ...(subject?.unknown ?? [])])];
+  const number = template.channel !== "email" ? whatsappOf(lead) : null;
+  const email = lead.contacts?.find((c) => c.kind === "email")?.value ?? null;
+  const mailto = `mailto:${email ?? ""}?${new URLSearchParams({ subject: subject?.text ?? "", body: text }).toString().replace(/\+/g, "%20")}`;
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatus("Copiado.");
+    } catch {
+      setStatus("No se pudo copiar solo: seleccioná el texto y copialo con Ctrl+C.");
+    }
+  }
+
+  async function log() {
+    if (!onLog) return;
+    try {
+      await onLog(`Le mandé el mensaje «${template.name}»${via ? ` por ${via}` : ""}.`);
+      setStatus("Quedó anotado en el historial del prospecto.");
+    } catch (e) {
+      setStatus(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  return (
+    <>
+      <div className="field">
+        <label htmlFor="m-template">Mensaje guardado</label>
+        <select id="m-template" className="select" value={template.id} onChange={(e) => { setId(Number(e.target.value)); setStatus(null); }}>
+          {templates.map((t) => <option key={t.id} value={t.id}>{t.name} · {CHANNELS[t.channel]}</option>)}
+        </select>
+      </div>
+      {(missing.length > 0 || unknown.length > 0) && (
+        <div className="alert warning" role="status">
+          {missing.length > 0 && <>Falta un dato de este prospecto: {missing.map((m) => `{${m}}`).join(", ")}. Completalo a mano antes de mandar. </>}
+          {unknown.length > 0 && <>No conozco {unknown.map((m) => `{${m}}`).join(", ")}: revisá el mensaje guardado.</>}
+        </div>
+      )}
+      {subject && (
+        <div className="field">
+          <span className="label">Asunto</span>
+          <span className="small">{subject.text}</span>
+        </div>
+      )}
+      <div className="field">
+        <label htmlFor="m-list-text">Mensaje</label>
+        <textarea id="m-list-text" className="input textarea" rows={10} value={text} onChange={(e) => setText(e.target.value)} />
+        <span className="small faint">{text.length} caracteres · los cambios son solo para este envío</span>
+      </div>
+      <div className="row wrap" style={{ gap: 8 }}>
+        <button className="btn btn-primary btn-sm" onClick={copy}>Copiar</button>
+        {template.channel !== "email" && (number ? (
+          <a className="btn btn-secondary btn-sm" href={whatsappUrl(number, text)} target="_blank" rel="noreferrer"
+            onClick={() => setVia("WhatsApp")}>Abrir WhatsApp</a>
+        ) : (
+          <span className="small faint">Sin WhatsApp seguro: cargalo en «Otros contactos» o copiá el texto.</span>
+        ))}
+        {template.channel !== "whatsapp" && (
+          <a className="btn btn-secondary btn-sm" href={mailto} onClick={() => setVia("mail")}
+            title={email ? `Para ${email}` : "No tiene mail cargado: completá el destinatario"}>Abrir mail</a>
+        )}
+        {template.channel !== "whatsapp" && !email && <span className="small faint">Sin mail cargado: completá el destinatario.</span>}
+        {onLog && <button className="btn btn-ghost btn-sm" onClick={log}>Anotar que se lo mandé</button>}
+      </div>
+    </>
+  );
+}
+
 // Mensaje sugerido para un negocio, en dos pasos: el primero (corto, sobre lo que destacan sus clientes, para que
-// responda) y el de la propuesta. Se puede corregir, copiar, abrir en WhatsApp y, en Mis prospectos, anotar.
-export function MessageDialog({ lead, onClose, onLog }: {
+// responda) y el de la propuesta. Se puede corregir, copiar, abrir en WhatsApp y, en Mis prospectos, anotar. Si su
+// lista tiene mensajes guardados, también se pueden usar esos ("De la lista").
+export function MessageDialog({ lead, onClose, onLog, templates = [] }: {
   lead: Lead;
   onClose: () => void;
   onLog?: (note: string) => Promise<void>;   // en Mis prospectos: dejar constancia en las notas
+  templates?: ListTemplate[];                // los mensajes guardados de su lista
 }) {
+  const [mode, setMode] = useState<"suggested" | "list">(templates.length ? "list" : "suggested");
   const info = useMemo(() => insights(lead), [lead]);
   const [sender, setSender] = useState<Sender>(loadSender);
   const [step, setStep] = useState<Step>("first");
@@ -106,6 +206,17 @@ export function MessageDialog({ lead, onClose, onLog }: {
           <button className="btn btn-ghost" onClick={onClose} aria-label="Cerrar mensaje">✕</button>
         </div>
         <div className="modal-body">
+          {templates.length > 0 && (
+            <div className="segmented" role="tablist" aria-label="Tipo de mensaje">
+              <button type="button" role="tab" aria-selected={mode === "list"} className={mode === "list" ? "on" : ""}
+                onClick={() => { setMode("list"); setStatus(null); }}>De la lista · {templates.length}</button>
+              <button type="button" role="tab" aria-selected={mode === "suggested"} className={mode === "suggested" ? "on" : ""}
+                onClick={() => { setMode("suggested"); setStatus(null); }}>Sugerido</button>
+            </div>
+          )}
+          {mode === "list" && templates.length > 0 ? (
+            <ListMessage lead={lead} templates={templates} sender={sender} onLog={onLog} setStatus={setStatus} />
+          ) : (<>
           <div className="segmented" role="tablist" aria-label="Paso">
             {STEPS.map((s) => (
               <button key={s.key} type="button" role="tab" aria-selected={step === s.key} className={step === s.key ? "on" : ""}
@@ -176,6 +287,7 @@ export function MessageDialog({ lead, onClose, onLog }: {
             )}
             {onLog && <button className="btn btn-ghost btn-sm" onClick={log}>Anotar que se lo mandé</button>}
           </div>
+          </>)}
 
           <details className="small muted">
             <summary>Tu firma</summary>
